@@ -187,8 +187,13 @@ def _even(value: float) -> int:
 #
 # سناب: تمويه ضيق أخف (boxblur نصف قطره clamp(min(w,h)/45, 6, 14)
 # بتمريرتين) على صندوقين صغيرين لكل موضع (الشبح + شريط النص) بدل
-# صندوق واحد كبير، وموقوت بـenable فلا يظهر إلا موضع واحد كل لحظة.
-# لايكي: delogo ضيق موقوت (أثبتته التجربة شبه غير مرئي)، مع قص
+# صندوق واحد كبير، وموقوت بـenable. صندوق نص أعلى اليسار ممتد حتى
+# 23% من الارتفاع (كان 21.5% فبقي طرف الشعار يطلّ من تحت حافته).
+# حول لحظة الانتقال تداخل قصير يغطي الموضعين معاً (انظر
+# _overlap_half) حتى لا تومض العلامة إن أخطأ الكشف بمقدار عينة،
+# وخارج هذا التداخل موضع واحد فقط كل لحظة.
+# لايكي: delogo ضيق موقوت بالتداخل القصير نفسه حول الانتقال
+# (أثبتته التجربة شبه غير مرئي)، مع قص
 # بطاقة النهاية عند كشفها بثقة فقط (انظر _detect_likee_end_card).
 # عرض صندوق النص يكبر مع طول اسم المستخدم إن عُرف من الرابط، وإلا
 # هامش افتراضي يغطي أسماء متوسطة؛ الأسماء الأطول من السقف قد يبقى
@@ -327,6 +332,36 @@ def _detect_switch(
     return best
 
 
+def _overlap_half(fps: float) -> float:
+    """نصف نافذة التداخل حول لحظة الانتقال بالثواني.
+
+    لحظة الانتقال المكشوفة تقدير بحدود عينة واحدة (candidate =
+    t - interval/2)، فبلا تداخل قد تومض العلامة لحظة عند التبديل إن
+    وقع الانتقال الفعلي قبل/بعد التقدير. النصف clamp(1.25/fps,
+    0.35, 1.25): عند fps=10 (المقاطع القصيرة) 0.35s، ويكبر مع
+    تباعد العينات في المقاطع الطويلة حتى 1.25s كحد أقصى. fps<=0
+    (تعذر التحليل واحتياطي المنتصف) يأخذ الحد الأقصى احتياطاً.
+    """
+    if fps <= 0:
+        return 1.25
+    return min(1.25, max(0.35, 1.25 / fps))
+
+
+def _enable_expr(pos: int, first_pos: int, switch: float, half: float,
+                 content_end: float) -> str:
+    """تعبير enable لصندوق موضع pos مع تداخل حول الانتقال.
+
+    صناديق الموضع الأول تبقى حتى switch+half وصناديق الثاني تبدأ من
+    switch-half، فالموضعان مغطيان معاً في [switch-half, switch+half]
+    وخارجها موضع واحد فقط. الحدود مقصوصة إلى [0, content_end] فتبقى
+    التعابير صالحة عند تبديل قريب من البداية/النهاية أو احتياطي
+    المنتصف.
+    """
+    if pos == first_pos:
+        return f"lt(t,{min(content_end, switch + half):.3f})"
+    return f"gte(t,{max(0.0, switch - half):.3f})"
+
+
 def _detect_likee_end_card(metrics: list[dict], duration: float) -> float | None:
     """لحظة قص بطاقة نهاية لايكي أو None؛ لا قص عند أي شك.
 
@@ -392,7 +427,7 @@ def _snap_boxes(width: int, height: int,
     text_w = min(0.58, max(0.355, 0.035 + 0.029 * name_len))
     fracs = [
         (1, (0.045, 0.062, 0.130, 0.085)),                    # شبح أعلى اليسار
-        (1, (0.005, 0.140, text_w, 0.075)),                   # نص أعلى اليسار
+        (1, (0.005, 0.140, text_w, 0.090)),                   # نص أعلى اليسار (حتى 23%)
         (2, (0.795, 0.800, 0.130, 0.085)),                    # شبح أسفل اليمين
         (2, (0.995 - text_w, 0.880, text_w, 0.075)),          # نص أسفل اليمين
     ]
@@ -485,8 +520,11 @@ def blur_snapchat_watermark(
     source: Path, dest: Path, is_canceled: CancelFn, deadline: float,
     target_tier: int = 0, username: str | None = None,
 ) -> dict:
-    """تمويه ضيق موقوت لعلامة سناب: موضع واحد فقط بكل لحظة.
+    """تمويه ضيق موقوت لعلامة سناب، بتداخل قصير حول الانتقال.
 
+    موضع واحد فقط بكل لحظة خارج نافذة التداخل [switch-half,
+    switch+half] حيث يُغطى الموضعان معاً حتى لا تومض العلامة عند
+    التبديل (half من _overlap_half بحسب معدل العينات الفعلي).
     يعيد {"switch": لحظة الانتقال, "detected": هل كُشفت أم احتياطي
     المنتصف, "cut": None}. يرفع UserError عند الفشل فيُسلَّم الأصلي.
     """
@@ -502,6 +540,7 @@ def blur_snapchat_watermark(
     else:
         switch, first_pos, detected = duration / 2, 1, False
     switch = min(max(switch, 0.1), max(0.1, duration - 0.1))
+    half = _overlap_half(fps)
     boxes = _snap_boxes(width, height, username)
     radius = max(6, min(14, min(width, height) // 45))
     blur = f"boxblur={radius}:2:{max(3, radius // 2)}:2"
@@ -510,15 +549,16 @@ def blur_snapchat_watermark(
         parts.append(f"[s{idx}]crop={w}:{h}:{x}:{y},{blur}[b{idx}]")
     current = "base"
     for idx, (pos, x, y, _w, _h) in enumerate(boxes):
-        when = "lt" if pos == first_pos else "gte"
+        enable = _enable_expr(pos, first_pos, switch, half, duration)
         nxt = "tmp" if idx < len(boxes) - 1 else "pre"
         parts.append(
-            f"[{current}][b{idx}]overlay={x}:{y}:enable='{when}(t,{switch:.3f})'[{nxt}]")
+            f"[{current}][b{idx}]overlay={x}:{y}:enable='{enable}'[{nxt}]")
         current = "tmp"
     parts.append(f"[pre]null{_scale_suffix(width, height, target_tier)}[v]")
     _run_watermark_ffmpeg(source, dest, ";".join(parts), duration,
                           is_canceled, deadline)
-    log.info("snap watermark switch=%.2f detected=%s", switch, detected)
+    log.info("snap watermark switch=%.2f half=%.2f detected=%s",
+             switch, half, detected)
     return {"switch": switch, "detected": detected, "cut": None}
 
 
@@ -528,6 +568,8 @@ def process_likee_watermark(
 ) -> dict:
     """delogo ضيق موقوت لعلامة لايكي + قص بطاقة النهاية عند كشفها بثقة.
 
+    تداخل قصير حول الانتقال كما في سناب (الموضعان مغطيان معاً في
+    [switch-half, switch+half] حتى لا تومض العلامة عند التبديل).
     يعيد {"switch"، "detected"، "cut": لحظة القص أو None}. عند عدم
     التأكد من البطاقة يبقى الفيديو كاملاً. يرفع UserError عند فشل
     المعالجة فيُسلَّم الأصلي مع تنبيه.
@@ -546,11 +588,12 @@ def process_likee_watermark(
     else:
         switch, first_pos, detected = content_end / 2, 1, False
     switch = min(max(switch, 0.1), max(0.1, content_end - 0.1))
+    half = _overlap_half(fps)
     chain = []
     for pos, x, y, w, h in _likee_boxes(width, height, username):
-        when = "lt" if pos == first_pos else "gte"
+        enable = _enable_expr(pos, first_pos, switch, half, content_end)
         chain.append(
-            f"delogo=x={x}:y={y}:w={w}:h={h}:show=0:enable='{when}(t,{switch:.3f})'")
+            f"delogo=x={x}:y={y}:w={w}:h={h}:show=0:enable='{enable}'")
     if cut:
         chain.append(f"trim=0:{cut:.3f},setpts=PTS-STARTPTS")
     filt = "[0:v]" + ",".join(chain) + _scale_suffix(width, height, target_tier) + "[v]"
@@ -559,8 +602,8 @@ def process_likee_watermark(
         filt += f";[0:a]atrim=0:{cut:.3f},asetpts=PTS-STARTPTS[a]"
     _run_watermark_ffmpeg(source, dest, filt, cut or duration,
                           is_canceled, deadline, audio_filtered=audio_filtered)
-    log.info("likee watermark switch=%.2f detected=%s cut=%s",
-             switch, detected, f"{cut:.2f}" if cut else "-")
+    log.info("likee watermark switch=%.2f half=%.2f detected=%s cut=%s",
+             switch, half, detected, f"{cut:.2f}" if cut else "-")
     return {"switch": switch, "detected": detected, "cut": cut}
 
 
