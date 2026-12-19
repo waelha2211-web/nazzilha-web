@@ -16,6 +16,7 @@ const els = {
   historyCard: $("historyCard"), historyList: $("historyList"),
   historySearch: $("historySearch"), historyEmpty: $("historyEmpty"),
   platformChips: $("platformChips"), historySort: $("historySort"),
+  historySortValue: $("historySortValue"), historySortMenu: $("historySortMenu"),
   clearHistoryBtn: $("clearHistoryBtn"), toast: $("toast"),
   shareAutoToggle: $("shareAutoToggle"), notifyBtn: $("notifyBtn"), notifyNote: $("notifyNote"),
   error: $("error"), notice: $("notice"), installBtn: $("installBtn"),
@@ -350,6 +351,19 @@ function trimHistory(list, limit) {
   }
   return out;
 }
+const SORT_OPTIONS = [
+  { value: "newest", label: "الأحدث" },
+  { value: "oldest", label: "الأقدم" },
+  { value: "largest", label: "الأكبر حجماً" },
+  { value: "smallest", label: "الأصغر حجماً" },
+];
+function normalizeSort(value) {
+  return SORT_OPTIONS.some((o) => o.value === value) ? value : "newest";
+}
+function sortLabel(value) {
+  const found = SORT_OPTIONS.find((o) => o.value === normalizeSort(value));
+  return found ? found.label : SORT_OPTIONS[0].label;
+}
 function sortHistoryEntries(entries, sort) {
   /* entries: [{item, idx}] — الحجم المجهول يغرق آخراً بالاتجاهين كالتطبيق */
   const at = (e) => Number(e.item && e.item.at) || 0;
@@ -478,14 +492,76 @@ function historyCounts(h) {
 }
 let historyFilter = "all";
 let historyPlatform = "all";
-let historySort = ["newest", "oldest", "largest", "smallest"]
-  .includes(lsGet(LS.historySort, "newest")) ? lsGet(LS.historySort, "newest") : "newest";
-if (els.historySort) {
-  els.historySort.value = historySort;
-  els.historySort.addEventListener("change", () => {
-    historySort = els.historySort.value;
-    lsSet(LS.historySort, historySort);
-    renderHistory();
+let historySort = normalizeSort(lsGet(LS.historySort, "newest"));
+/* قائمة ترتيب مخصصة بهوية «دمشقي ليلي» بدل قائمة النظام البيضاء */
+function refreshSortUi() {
+  if (els.historySortValue) els.historySortValue.textContent = sortLabel(historySort);
+  if (els.historySortMenu) {
+    els.historySortMenu.querySelectorAll("[data-sort]").forEach((li) =>
+      li.setAttribute("aria-selected",
+        li.dataset.sort === historySort ? "true" : "false"));
+  }
+}
+function setSortMenuOpen(open, focusSelected) {
+  if (!els.historySort || !els.historySortMenu) return;
+  els.historySortMenu.hidden = !open;
+  els.historySort.setAttribute("aria-expanded", open ? "true" : "false");
+  if (open && focusSelected) {
+    const selected = els.historySortMenu
+      .querySelector('[data-sort="' + historySort + '"]');
+    if (selected) selected.focus();
+  }
+}
+function chooseSort(value) {
+  historySort = normalizeSort(value);
+  lsSet(LS.historySort, historySort);
+  refreshSortUi();
+  setSortMenuOpen(false);
+  renderHistory();
+  if (els.historySort) els.historySort.focus();
+}
+if (els.historySort && els.historySortMenu) {
+  refreshSortUi();
+  const sortOptions = () =>
+    [...els.historySortMenu.querySelectorAll("[data-sort]")];
+  els.historySort.addEventListener("click", () =>
+    setSortMenuOpen(els.historySortMenu.hidden));
+  els.historySort.addEventListener("keydown", (e) => {
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      setSortMenuOpen(true, true);
+    } else if (e.key === "Escape") {
+      setSortMenuOpen(false);
+    }
+  });
+  sortOptions().forEach((li) => {
+    li.addEventListener("click", () => chooseSort(li.dataset.sort));
+    li.addEventListener("keydown", (e) => {
+      const options = sortOptions();
+      const idx = options.indexOf(li);
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        e.preventDefault();
+        const next = e.key === "ArrowDown"
+          ? options[(idx + 1) % options.length]
+          : options[(idx - 1 + options.length) % options.length];
+        next.focus();
+      } else if (e.key === "Home" || e.key === "End") {
+        e.preventDefault();
+        (e.key === "Home" ? options[0] : options[options.length - 1]).focus();
+      } else if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        chooseSort(li.dataset.sort);
+      } else if (e.key === "Escape" || e.key === "Tab") {
+        setSortMenuOpen(false);
+        if (e.key === "Escape") els.historySort.focus();
+      }
+    });
+  });
+  document.addEventListener("click", (e) => {
+    if (!els.historySortMenu.hidden
+        && !e.target.closest(".sort-dropdown")) {
+      setSortMenuOpen(false);
+    }
   });
 }
 function renderPlatformChips(h) {
@@ -507,7 +583,9 @@ function renderPlatformChips(h) {
     chip.className = "platform-chip" + (historyPlatform === key ? " is-active" : "");
     chip.dataset.platform = key;
     chip.setAttribute("aria-pressed", historyPlatform === key ? "true" : "false");
-    chip.textContent = label + " ";
+    const labelSpan = document.createElement("span");
+    labelSpan.textContent = label;
+    chip.appendChild(labelSpan);
     const c = document.createElement("span");
     c.className = "count";
     c.textContent = "(" + count + ")";

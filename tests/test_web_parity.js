@@ -14,6 +14,7 @@ const pure = src.slice(src.indexOf("*/", begin) + 2, end);
 const api = new Function(pure + `
   return { PLATFORM_KEYS, PLATFORM_LABELS, historyPlatformKey,
            presentPlatformKeys, HISTORY_LIMIT, trimHistory,
+           SORT_OPTIONS, normalizeSort, sortLabel,
            sortHistoryEntries, serializeQueue, restoreQueueData, shareAction };
 `)();
 
@@ -74,6 +75,18 @@ check("sort newest/oldest", () => {
 check("sort largest/smallest, unknown size last both ways", () => {
   assert.deepStrictEqual(order("largest"), [1, 0, 3, 2]);
   assert.deepStrictEqual(order("smallest"), [3, 0, 1, 2]);
+});
+check("sort dropdown options map values to Arabic labels", () => {
+  assert.deepStrictEqual(api.SORT_OPTIONS.map((o) => o.value),
+    ["newest", "oldest", "largest", "smallest"]);
+  assert.strictEqual(api.sortLabel("newest"), "الأحدث");
+  assert.strictEqual(api.sortLabel("oldest"), "الأقدم");
+  assert.strictEqual(api.sortLabel("largest"), "الأكبر حجماً");
+  assert.strictEqual(api.sortLabel("smallest"), "الأصغر حجماً");
+  assert.strictEqual(api.normalizeSort("largest"), "largest");
+  assert.strictEqual(api.normalizeSort("bogus"), "newest");
+  assert.strictEqual(api.normalizeSort(null), "newest");
+  assert.strictEqual(api.sortLabel("bogus"), "الأحدث");
 });
 check("sort does not mutate input", () => {
   const before = entries.map((e) => e.idx);

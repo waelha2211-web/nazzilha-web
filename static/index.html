@@ -26,12 +26,30 @@
   </header>
 
   <nav class="topnav" aria-label="أقسام نزّلها">
-    <button type="button" class="nav-pill is-active" data-nav="homeSection">الرئيسية</button>
-    <button type="button" class="nav-pill" data-nav="historyCard">السجل</button>
-    <button type="button" class="nav-pill" data-nav="historyCard" data-nav-filter="favorites">المفضلة ♥</button>
-    <button type="button" class="nav-pill" data-nav="historyCard" data-nav-filter="image">الصور</button>
-    <button type="button" class="nav-pill" data-nav="settingsCard">الإعدادات</button>
-    <button type="button" class="nav-pill" data-nav="aboutCard">حول</button>
+    <button type="button" class="nav-pill is-active" data-nav="homeSection">
+      <svg class="pill-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 3.2 21 11h-2.6v9.2h-4.9v-6h-3v6H5.6V11H3Z"/></svg>
+      <span>الرئيسية</span>
+    </button>
+    <button type="button" class="nav-pill" data-nav="historyCard">
+      <svg class="pill-icon pill-icon-stroke" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4.6 5.2A9 9 0 1 1 3.4 13"/><path d="M3.2 4.8v5h5"/><path d="M12 7.5V12l3.2 2"/></svg>
+      <span>السجل</span>
+    </button>
+    <button type="button" class="nav-pill" data-nav="historyCard" data-nav-filter="favorites">
+      <svg class="pill-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 20.7C6.4 16.9 3 13.7 3 10.1 3 7.3 5.1 5 7.8 5c1.7 0 3.3.9 4.2 2.3C12.9 5.9 14.5 5 16.2 5 18.9 5 21 7.3 21 10.1c0 3.6-3.4 6.8-9 10.6Z"/></svg>
+      <span>المفضلة</span>
+    </button>
+    <button type="button" class="nav-pill" data-nav="historyCard" data-nav-filter="image">
+      <svg class="pill-icon pill-icon-stroke" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="3.5" y="5" width="17" height="14" rx="2"/><circle cx="9" cy="10" r="1.7"/><path d="m5 17 4.4-4.2 3.1 2.9 2.7-2.5L19.5 17"/></svg>
+      <span>الصور</span>
+    </button>
+    <button type="button" class="nav-pill" data-nav="settingsCard">
+      <svg class="pill-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M10.8 3.6h2.4l.7 3.1a7.5 7.5 0 0 1 2.2 1.3l3-1 1.2 2.1-2.3 2.2c.1.7.1 1.5 0 2.2l2.3 2.2-1.2 2.1-3-1a7.5 7.5 0 0 1-2.2 1.3l-.7 3.1h-2.4l-.7-3.1a7.5 7.5 0 0 1-2.2-1.3l-3 1-1.2-2.1L6 13.5a8 8 0 0 1 0-2.2L3.7 9.1 4.9 7l3 1a7.5 7.5 0 0 1 2.2-1.3Zm1.2 5.2a3.2 3.2 0 1 0 0 6.4 3.2 3.2 0 0 0 0-6.4Z"/></svg>
+      <span>الإعدادات</span>
+    </button>
+    <button type="button" class="nav-pill" data-nav="aboutCard">
+      <svg class="pill-icon pill-icon-stroke" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="8.5"/><path d="M12 11v5.2"/><circle class="pill-icon-dot" cx="12" cy="7.8" r="1.15"/></svg>
+      <span>حول</span>
+    </button>
   </nav>
 
   <section class="card" id="homeSection" aria-label="تحميل فيديو">
@@ -98,24 +116,49 @@
       <button id="clearHistoryBtn" type="button" class="btn btn-ghost btn-small">مسح السجل</button>
     </div>
     <div class="history-filters" role="group" aria-label="فرز السجل">
-      <button type="button" class="filter-pill is-active" data-filter="all">الكل <span class="count" data-count="all"></span></button>
-      <button type="button" class="filter-pill" data-filter="video">فيديوهات <span class="count" data-count="video"></span></button>
-      <button type="button" class="filter-pill" data-filter="audio">صوتيات <span class="count" data-count="audio"></span></button>
-      <button type="button" class="filter-pill" data-filter="image">صور <span class="count" data-count="image"></span></button>
-      <button type="button" class="filter-pill" data-filter="favorites">المفضلة ♥ <span class="count" data-count="favorites"></span></button>
+      <button type="button" class="filter-pill is-active" data-filter="all">
+        <svg class="pill-icon pill-icon-stroke" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="4" y="4" width="7" height="7" rx="1.6"/><rect x="13" y="4" width="7" height="7" rx="1.6"/><rect x="4" y="13" width="7" height="7" rx="1.6"/><rect x="13" y="13" width="7" height="7" rx="1.6"/></svg>
+        <span>الكل</span><span class="count" data-count="all"></span>
+      </button>
+      <button type="button" class="filter-pill" data-filter="video">
+        <svg class="pill-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="9"/><path class="pill-icon-cutout" d="m10 8.2 6 3.8-6 3.8Z"/></svg>
+        <span>فيديوهات</span><span class="count" data-count="video"></span>
+      </button>
+      <button type="button" class="filter-pill" data-filter="audio">
+        <svg class="pill-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M9 18.2V6l10-2v11.2a3.4 3.4 0 1 1-2-3.1V7.2L11 8.8v9.4a3.4 3.4 0 1 1-2-3Z"/></svg>
+        <span>صوتيات</span><span class="count" data-count="audio"></span>
+      </button>
+      <button type="button" class="filter-pill" data-filter="image">
+        <svg class="pill-icon pill-icon-stroke" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="3.5" y="5" width="17" height="14" rx="2"/><circle cx="9" cy="10" r="1.7"/><path d="m5 17 4.4-4.2 3.1 2.9 2.7-2.5L19.5 17"/></svg>
+        <span>صور</span><span class="count" data-count="image"></span>
+      </button>
+      <button type="button" class="filter-pill" data-filter="favorites">
+        <svg class="pill-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 20.7C6.4 16.9 3 13.7 3 10.1 3 7.3 5.1 5 7.8 5c1.7 0 3.3.9 4.2 2.3C12.9 5.9 14.5 5 16.2 5 18.9 5 21 7.3 21 10.1c0 3.6-3.4 6.8-9 10.6Z"/></svg>
+        <span>المفضلة</span><span class="count" data-count="favorites"></span>
+      </button>
     </div>
     <div id="platformChips" class="platform-chips" role="group" aria-label="فرز السجل حسب المنصة"></div>
     <div class="history-tools">
       <input id="historySearch" class="history-search" type="search" inputmode="search"
              autocomplete="off" placeholder="ابحث بالاسم أو المنصة…" aria-label="بحث في السجل بالاسم">
-      <label class="sort-label" for="historySort">الترتيب:
-        <select id="historySort" class="history-sort" aria-label="ترتيب السجل">
-          <option value="newest">الأحدث</option>
-          <option value="oldest">الأقدم</option>
-          <option value="largest">الأكبر حجماً</option>
-          <option value="smallest">الأصغر حجماً</option>
-        </select>
-      </label>
+      <div class="sort-row">
+        <span class="sort-label" id="sortLabel">الترتيب:</span>
+        <div class="sort-dropdown">
+          <button type="button" id="historySort" class="sort-btn"
+                  aria-haspopup="listbox" aria-expanded="false"
+                  aria-labelledby="sortLabel historySortValue">
+            <span id="historySortValue">الأحدث</span>
+            <svg class="sort-chevron" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="m6 9.5 6 6 6-6"/></svg>
+          </button>
+          <ul id="historySortMenu" class="sort-menu" role="listbox"
+              aria-labelledby="sortLabel" hidden>
+            <li role="option" tabindex="-1" data-sort="newest" aria-selected="true"><span class="sort-check" aria-hidden="true">✓</span><span>الأحدث</span></li>
+            <li role="option" tabindex="-1" data-sort="oldest" aria-selected="false"><span class="sort-check" aria-hidden="true">✓</span><span>الأقدم</span></li>
+            <li role="option" tabindex="-1" data-sort="largest" aria-selected="false"><span class="sort-check" aria-hidden="true">✓</span><span>الأكبر حجماً</span></li>
+            <li role="option" tabindex="-1" data-sort="smallest" aria-selected="false"><span class="sort-check" aria-hidden="true">✓</span><span>الأصغر حجماً</span></li>
+          </ul>
+        </div>
+      </div>
     </div>
     <div id="historyList"></div>
     <p id="historyEmpty" class="empty-state" hidden></p>

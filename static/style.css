@@ -43,7 +43,10 @@ h1 {
   text-shadow: 0 2px 18px rgba(242, 201, 76, 0.35);
 }
 h1.small { font-size: 1.7rem; }
-.tagline { margin: 0; color: var(--muted); font-size: 1.05rem; }
+.tagline {
+  margin: 0 auto; max-width: 24em; color: var(--muted); font-size: 1.05rem;
+  text-wrap: balance;
+}
 .card {
   background: var(--card);
   border: 1px solid rgba(217, 169, 60, 0.35);
@@ -192,27 +195,63 @@ textarea#url { resize: vertical; min-height: 52px; font-family: inherit; }
 /* تنقّل علوي وفرز/بحث/مفضلة السجل (مساواة بالتطبيق، لآيفون خصوصاً) */
 .topnav {
   position: sticky; top: calc(8px + env(safe-area-inset-top)); z-index: 20;
-  display: flex; gap: 8px; overflow-x: auto; padding: 8px;
+  display: flex; gap: 8px; overflow-x: auto;
+  padding: 8px 12px; scroll-padding-inline: 12px;
   margin-bottom: 16px; border-radius: 999px;
   background: rgba(7, 16, 46, 0.88); border: 1px solid rgba(217, 169, 60, 0.4);
   backdrop-filter: blur(10px); -webkit-overflow-scrolling: touch;
   scrollbar-width: none;
+  /* تلاشٍ عند جهة التمرير حتى لا تُقصّ كلمة من منتصفها بصرياً */
+  -webkit-mask-image: linear-gradient(to left, #000 calc(100% - 28px), transparent);
+  mask-image: linear-gradient(to left, #000 calc(100% - 28px), transparent);
 }
 .topnav::-webkit-scrollbar { display: none; }
 .nav-pill, .filter-pill {
-  flex: none; font: inherit; font-weight: 700; cursor: pointer;
-  padding: 8px 16px; border-radius: 999px; color: var(--ink);
+  flex: none; display: inline-flex; align-items: center; gap: 7px;
+  font: inherit; font-weight: 700; cursor: pointer; white-space: nowrap;
+  padding: 8px 14px; border-radius: 999px; color: var(--ink);
   background: rgba(4, 8, 29, 0.55); border: 1px solid rgba(185, 192, 221, 0.4);
   -webkit-tap-highlight-color: transparent;
 }
+.pill-icon {
+  width: 18px; height: 18px; flex: none;
+  fill: var(--gold-2); color: var(--gold-2);
+}
+.pill-icon-stroke {
+  fill: none; stroke: currentColor; stroke-width: 2;
+  stroke-linecap: round; stroke-linejoin: round;
+}
+.pill-icon-dot { fill: currentColor; stroke: none; }
+.pill-icon-cutout { fill: #0a173f; }
 .nav-pill.is-active, .filter-pill.is-active {
   background: linear-gradient(180deg, var(--gold-2), var(--gold));
   color: #231a02; border-color: transparent;
 }
+.nav-pill.is-active .pill-icon, .filter-pill.is-active .pill-icon {
+  fill: #231a02; color: #231a02;
+}
+.nav-pill.is-active .pill-icon-stroke, .filter-pill.is-active .pill-icon-stroke {
+  fill: none;
+}
+.nav-pill.is-active .pill-icon-cutout, .filter-pill.is-active .pill-icon-cutout {
+  fill: var(--gold-2);
+}
 section.card { scroll-margin-top: calc(76px + env(safe-area-inset-top)); }
-.history-filters { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
-.filter-pill { padding: 6px 14px; font-size: 0.95rem; }
-.filter-pill .count { opacity: 0.75; font-variant-numeric: tabular-nums; }
+.history-filters {
+  display: flex; gap: 8px; flex-wrap: nowrap; overflow-x: auto;
+  padding: 2px 2px 6px; margin: 0 -2px 8px;
+  scroll-padding-inline: 2px;
+  -webkit-overflow-scrolling: touch; scrollbar-width: none;
+  -webkit-mask-image: linear-gradient(to left, #000 calc(100% - 24px), transparent);
+  mask-image: linear-gradient(to left, #000 calc(100% - 24px), transparent);
+}
+.history-filters::-webkit-scrollbar { display: none; }
+.filter-pill { padding: 7px 13px; font-size: 0.95rem; }
+.filter-pill .pill-icon { width: 16px; height: 16px; }
+.filter-pill .count, .platform-chip .count {
+  opacity: 0.75; font-variant-numeric: tabular-nums;
+}
+.filter-pill .count:empty, .platform-chip .count:empty { display: none; }
 .history-search {
   width: 100%; font: inherit; font-size: 16px; /* يمنع زوم سفاري */
   padding: 11px 14px; margin-bottom: 12px; border-radius: 12px;
@@ -236,12 +275,17 @@ section.card { scroll-margin-top: calc(76px + env(safe-area-inset-top)); }
 
 /* شرائح منصات وترتيب ومشاركة وحفظ قائمة (مساواة بالتطبيق) */
 .platform-chips {
-  display: flex; gap: 8px; overflow-x: auto; padding-bottom: 4px;
-  margin-bottom: 10px; -webkit-overflow-scrolling: touch; scrollbar-width: none;
+  display: flex; gap: 8px; overflow-x: auto;
+  padding: 2px 2px 6px; margin: 0 -2px 8px;
+  scroll-padding-inline: 2px;
+  -webkit-overflow-scrolling: touch; scrollbar-width: none;
+  -webkit-mask-image: linear-gradient(to left, #000 calc(100% - 24px), transparent);
+  mask-image: linear-gradient(to left, #000 calc(100% - 24px), transparent);
 }
 .platform-chips::-webkit-scrollbar { display: none; }
 .platform-chip {
-  flex: none; font: inherit; font-weight: 700; cursor: pointer;
+  flex: none; display: inline-flex; align-items: center; gap: 6px;
+  font: inherit; font-weight: 700; cursor: pointer; white-space: nowrap;
   padding: 6px 14px; border-radius: 999px; color: var(--ink);
   background: rgba(4, 8, 29, 0.55); border: 1px solid rgba(185, 192, 221, 0.4);
   -webkit-tap-highlight-color: transparent;
@@ -250,19 +294,50 @@ section.card { scroll-margin-top: calc(76px + env(safe-area-inset-top)); }
   background: linear-gradient(180deg, var(--gold-2), var(--gold));
   color: #231a02; border-color: transparent;
 }
-.platform-chip .count { opacity: 0.75; font-variant-numeric: tabular-nums; }
-.history-tools { display: flex; gap: 8px; align-items: stretch; margin-bottom: 12px; }
-.history-tools .history-search { flex: 1; min-width: 0; margin-bottom: 0; }
-.sort-label {
-  flex: none; display: flex; align-items: center; gap: 6px;
-  color: var(--gold-2); font-weight: 700;
+/* البحث سطر كامل، والترتيب سطر مستقل تحته: لا كلمات ملزقة ولا مقصوصة */
+.history-tools {
+  display: flex; flex-direction: column; gap: 10px; margin-bottom: 14px;
 }
-.history-sort {
-  font: inherit; font-size: 16px; /* يمنع زوم سفاري */
-  padding: 10px 8px; border-radius: 12px; color: var(--ink);
+.history-tools .history-search { width: 100%; margin-bottom: 0; }
+.sort-row { display: flex; align-items: center; gap: 10px; }
+.sort-label { flex: none; color: var(--gold-2); font-weight: 700; }
+.sort-dropdown { position: relative; flex: 1; min-width: 0; }
+.sort-btn {
+  width: 100%; display: flex; align-items: center; justify-content: space-between;
+  gap: 10px; font: inherit; font-size: 1rem; font-weight: 700; cursor: pointer;
+  padding: 11px 14px; border-radius: 12px; color: var(--ink);
   border: 1px solid rgba(217, 169, 60, 0.55);
   background: rgba(4, 8, 29, 0.75);
+  -webkit-tap-highlight-color: transparent;
 }
+.sort-btn:focus-visible { outline: 2px solid var(--gold); outline-offset: 1px; }
+.sort-chevron {
+  width: 18px; height: 18px; flex: none; fill: none;
+  stroke: var(--gold-2); stroke-width: 2.2;
+  stroke-linecap: round; stroke-linejoin: round;
+  transition: transform 0.18s ease;
+}
+.sort-btn[aria-expanded="true"] .sort-chevron { transform: rotate(180deg); }
+.sort-menu {
+  position: absolute; z-index: 30; inset-inline: 0;
+  top: calc(100% + 6px); margin: 0; padding: 6px; list-style: none;
+  border-radius: 14px; border: 1px solid rgba(217, 169, 60, 0.6);
+  background: #0c1a45; box-shadow: 0 16px 38px rgba(0, 0, 0, 0.55);
+}
+.sort-menu li {
+  display: flex; align-items: center; gap: 8px;
+  padding: 10px 12px; border-radius: 10px; cursor: pointer;
+  color: var(--ink); font-weight: 600;
+}
+.sort-menu li:hover, .sort-menu li:focus {
+  background: rgba(242, 201, 76, 0.14); outline: none;
+}
+.sort-menu li[aria-selected="true"] { color: var(--gold-2); font-weight: 800; }
+.sort-check {
+  width: 18px; flex: none; text-align: center;
+  color: var(--gold-2); visibility: hidden;
+}
+.sort-menu li[aria-selected="true"] .sort-check { visibility: visible; }
 .share-btn { white-space: nowrap; }
 .queue-head-actions { display: flex; gap: 8px; flex: none; }
 .toast {
@@ -272,4 +347,21 @@ section.card { scroll-margin-top: calc(76px + env(safe-area-inset-top)); }
   border-radius: 14px; text-align: center; font-weight: 700;
   color: #231a02; background: linear-gradient(180deg, #f7d774, var(--gold));
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
+}
+
+/* ضبط مسافات الشاشات الضيقة: لا نص ملزق ولا مقصوص */
+@media (max-width: 430px) {
+  .card { padding: 16px 14px; }
+  .section-head { align-items: flex-start; flex-wrap: wrap; }
+  .queue-head-actions { flex-wrap: wrap; justify-content: flex-end; }
+  .setting-row { flex-wrap: wrap; }
+  .queue-item, .history-item { gap: 10px; padding: 10px; }
+  .queue-item img, .history-item img, .thumb-placeholder {
+    width: 72px; height: 52px;
+  }
+  .history-actions .btn-small, .queue-actions .btn-small {
+    padding: 7px 10px; font-size: 0.9rem;
+  }
+  .pills { gap: 7px; }
+  .pills span { padding: 8px 13px; }
 }
