@@ -12,9 +12,11 @@ const els = {
   previewNote: $("previewNote"), qualityFieldset: $("qualityFieldset"),
   downloadBtn: $("downloadBtn"), queueBtn: $("queueBtn"),
   queueCard: $("queueCard"), queueList: $("queueList"),
+  resumeQueueBtn: $("resumeQueueBtn"), clearQueueBtn: $("clearQueueBtn"),
   historyCard: $("historyCard"), historyList: $("historyList"),
   historySearch: $("historySearch"), historyEmpty: $("historyEmpty"),
-  clearHistoryBtn: $("clearHistoryBtn"),
+  platformChips: $("platformChips"), historySort: $("historySort"),
+  clearHistoryBtn: $("clearHistoryBtn"), toast: $("toast"),
   shareAutoToggle: $("shareAutoToggle"), notifyBtn: $("notifyBtn"), notifyNote: $("notifyNote"),
   error: $("error"), notice: $("notice"), installBtn: $("installBtn"),
 };
@@ -35,14 +37,25 @@ const PLATFORMS = [
   [/(^|\.)reddit\.com$|(^|\.)redd\.it$/, "ريديت"],
 ];
 const QUALITY_LABELS = { best: "أفضل جودة", "1080": "1080", "720": "720", "360": "360", mp3: "MP3 صوت" };
-const LS = { quality: "nazzilha.quality", shareAuto: "nazzilha.shareAuto", history: "nazzilha.history.v1" };
+const LS = { quality: "nazzilha.quality", shareAuto: "nazzilha.shareAuto",
+             history: "nazzilha.history.v1", historySort: "nazzilha.historySort",
+             queue: "nazzilha.queue.v1" };
 
 function lsGet(key, fallback) {
   try { const v = localStorage.getItem(key); return v == null ? fallback : JSON.parse(v); }
   catch { return fallback; }
 }
 function lsSet(key, value) {
-  try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* وضع خاص/ممتلئ: نتابع بلا حفظ */ }
+  try { localStorage.setItem(key, JSON.stringify(value)); return true; }
+  catch { return false; /* وضع خاص/ممتلئ: نتابع بلا حفظ */ }
+}
+let toastTimer = null;
+function showToast(msg) {
+  if (!els.toast) { showNotice(msg); return; }
+  els.toast.textContent = msg;
+  els.toast.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { els.toast.hidden = true; }, 3200);
 }
 
 function extractUrls(text) {
@@ -255,6 +268,133 @@ document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible") autoPasteOnFocus();
 });
 
+/*PURE-BEGIN — منطق صافٍ بلا DOM، يُختبر في Node من tests/test_web_parity.js */
+/* ترتيب شرائح المنصات وملصقاتها كما في تطبيق أندرويد (HistoryFilter) */
+const PLATFORM_KEYS = ["youtube", "tiktok", "facebook", "x", "instagram",
+  "threads", "snapchat", "likee", "kwai", "dailymotion", "vimeo",
+  "pinterest", "reddit", "tools", "other"];
+const PLATFORM_LABELS = { youtube: "يوتيوب", tiktok: "تيك توك",
+  facebook: "فيسبوك", x: "إكس", instagram: "إنستغرام", threads: "ثريدز",
+  snapchat: "سناب شات", likee: "لايكي", kwai: "كواي",
+  dailymotion: "ديلي موشن", vimeo: "فيميو", pinterest: "بينترست",
+  reddit: "ريديت", tools: "أدوات", other: "أخرى" };
+function historyPlatformKey(item) {
+  /* الملصق المحفوظ أولاً؛ سجل قديم بلا منصة يُستنتج من بادئة الاسم كالتطبيق */
+  const p = String((item && item.platform) || "").trim();
+  const lower = p.toLowerCase();
+  if (p.includes("يوتيوب") || lower.includes("youtube")) return "youtube";
+  if (p.includes("تيك توك") || lower.includes("tiktok")) return "tiktok";
+  if (p.includes("فيسبوك") || lower.includes("facebook")) return "facebook";
+  if (p === "X" || p.includes("إكس") || lower.includes("twitter")) return "x";
+  if (p.includes("إنستغرام") || p.includes("انستغرام")
+      || lower.includes("instagram")) return "instagram";
+  if (p.includes("ثريدز") || lower.includes("threads")) return "threads";
+  if (p.includes("سناب") || lower.includes("snapchat")) return "snapchat";
+  if (p.includes("لايكي") || lower.includes("likee")) return "likee";
+  if (p.includes("كواي") || lower.includes("kwai")) return "kwai";
+  if (p.includes("ديلي موشن") || lower.includes("dailymotion")
+      || lower.includes("dai.ly")) return "dailymotion";
+  if (p.includes("فيميو") || lower.includes("vimeo")) return "vimeo";
+  if (p.includes("بينترست") || lower.includes("pinterest")
+      || lower.includes("pin.it")) return "pinterest";
+  if (p.includes("ريديت") || lower.includes("reddit")
+      || lower.includes("redd.it")) return "reddit";
+  if (p.includes("أدوات") || lower.includes("tools")) return "tools";
+  if (p && p !== "—") return "other";
+  const n = String((item && item.filename) || "").toLowerCase();
+  const prefixes = [["likee-", "likee"], ["likee_", "likee"],
+    ["kwai-", "kwai"], ["kwai_", "kwai"],
+    ["dailymotion-", "dailymotion"], ["dailymotion_", "dailymotion"],
+    ["vimeo-", "vimeo"], ["vimeo_", "vimeo"],
+    ["threads-", "threads"], ["threads_", "threads"],
+    ["snapchat-", "snapchat"], ["snap-", "snapchat"],
+    ["instagram-", "instagram"], ["tiktok-", "tiktok"],
+    ["youtube-", "youtube"], ["facebook-", "facebook"],
+    ["pinterest-", "pinterest"], ["reddit-", "reddit"]];
+  for (const [prefix, key] of prefixes) if (n.startsWith(prefix)) return key;
+  /* رابط محفوظ بلا منصة: نستنتج من نطاقه قبل «أخرى» */
+  const url = String((item && item.url) || "").toLowerCase();
+  const hosts = [["youtube.", "youtube"], ["youtu.be", "youtube"],
+    ["tiktok.", "tiktok"], ["facebook.", "facebook"], ["fb.watch", "facebook"],
+    ["instagram.", "instagram"], ["threads.", "threads"],
+    ["snapchat.", "snapchat"], ["likee.", "likee"], ["kwai.", "kwai"],
+    ["kw.ai", "kwai"], ["dailymotion.", "dailymotion"], ["dai.ly", "dailymotion"],
+    ["vimeo.", "vimeo"], ["pinterest.", "pinterest"], ["pin.it", "pinterest"],
+    ["reddit.", "reddit"], ["redd.it", "reddit"],
+    ["x.com", "x"], ["twitter.", "x"]];
+  for (const [host, key] of hosts) if (url.includes(host)) return key;
+  return "other";
+}
+function presentPlatformKeys(items) {
+  const present = new Set((items || []).map(historyPlatformKey));
+  return PLATFORM_KEYS.filter((key) => present.has(key));
+}
+const HISTORY_LIMIT = 200;
+function trimHistory(list, limit) {
+  /* الأحدث أولاً؛ عند التجاوز تُحذف الأقدم غير المفضلة أولاً،
+     ولا تُمس المفضلة إلا إن فاضت وحدها عن الحد */
+  const max = limit || HISTORY_LIMIT;
+  const out = [...(list || [])];
+  while (out.length > max) {
+    let idx = -1;
+    for (let i = out.length - 1; i >= 0; i--) {
+      if (!out[i].favorite) { idx = i; break; }
+    }
+    out.splice(idx >= 0 ? idx : out.length - 1, 1);
+  }
+  return out;
+}
+function sortHistoryEntries(entries, sort) {
+  /* entries: [{item, idx}] — الحجم المجهول يغرق آخراً بالاتجاهين كالتطبيق */
+  const at = (e) => Number(e.item && e.item.at) || 0;
+  const size = (e) => Number(e.item && e.item.size) || 0;
+  const bySize = (a, b, largestFirst) => {
+    const sa = size(a), sb = size(b);
+    if (sa <= 0 && sb <= 0) return 0;
+    if (sa <= 0) return 1;
+    if (sb <= 0) return -1;
+    return largestFirst ? sb - sa : sa - sb;
+  };
+  return [...entries].sort((a, b) => {
+    let r = 0;
+    if (sort === "oldest") r = at(a) - at(b);
+    else if (sort === "largest") r = bySize(a, b, true);
+    else if (sort === "smallest") r = bySize(a, b, false);
+    else r = at(b) - at(a);
+    return r || (at(b) - at(a)) || (a.idx - b.idx);
+  });
+}
+const QUEUE_QUALITIES = ["best", "1080", "720", "360", "mp3"];
+function serializeQueue(items) {
+  /* يُحفظ المنتظر والجاري فقط؛ الجاري عند التحديث يصير «مقاطَع» لا مكتملاً */
+  return (items || [])
+    .filter((i) => i && (i.status === "waiting" || i.status === "running"))
+    .map((i) => ({ url: i.url,
+                   quality: QUEUE_QUALITIES.includes(i.quality) ? i.quality : "best",
+                   interrupted: i.status === "running" }));
+}
+function restoreQueueData(data) {
+  if (!Array.isArray(data)) return [];
+  const out = [];
+  for (const raw of data) {
+    if (!raw || typeof raw.url !== "string") continue;
+    let u;
+    try { u = new URL(raw.url); } catch { continue; }
+    if (u.protocol !== "http:" && u.protocol !== "https:") continue;
+    out.push({ url: u.href,
+               quality: QUEUE_QUALITIES.includes(raw.quality) ? raw.quality : "best",
+               interrupted: raw.interrupted === true });
+  }
+  return out;
+}
+function shareAction(env) {
+  /* مشاركة نظام إن وُجدت، وإلا نسخ الرابط، وإلا لا شيء متاحاً */
+  if (env && env.hasShare) return "share";
+  if (env && env.hasClipboard) return "copy";
+  return "none";
+}
+/*PURE-END*/
+
 /* ---------- السجل المحلي: مفضلة وفرز وبحث (مساواة بالتطبيق) ---------- */
 const AUDIO_EXT = /\.(mp3|m4a|opus|aac|ogg|wav)$/i;
 const IMAGE_EXT = /\.(jpg|jpeg|png|webp|gif)$/i;
@@ -275,7 +415,20 @@ function loadHistory() {
   if (!Array.isArray(h)) return [];
   return h.map(normalizeHistoryItem).filter(Boolean);
 }
-function saveHistory(h) { lsSet(LS.history, h.slice(0, 20)); }
+function saveHistory(h) {
+  /* حد 200 كالتطبيق؛ المصغّرات روابط لا بيانات مضمّنة فالحجم صغير،
+     وإن امتلأت حصة المتصفح تُقلم الأقدم غير المفضلة حتى يتسع، بلا انهيار */
+  let list = trimHistory(h);
+  while (!lsSet(LS.history, list)) {
+    if (!list.length) break;
+    let idx = -1;
+    for (let i = list.length - 1; i >= 0; i--) {
+      if (!list[i].favorite) { idx = i; break; }
+    }
+    if (idx < 0) break; // مفضلة فقط وما اتسعت: نترك المحفوظ السابق كما هو
+    list.splice(idx, 1);
+  }
+}
 function addHistory(entry) {
   const h = loadHistory();
   h.unshift(normalizeHistoryItem(entry));
@@ -296,11 +449,13 @@ function normalizeSearch(text) {
     .replace(/[إأآ]/g, "ا").replace(/ة/g, "ه").replace(/ى/g, "ي")
     .trim();
 }
-function historyMatches(item, filter, query) {
+function historyMatches(item, filter, query, platformKey) {
   if (filter === "video" && (isAudioItem(item) || isImageItem(item))) return false;
   if (filter === "audio" && !isAudioItem(item)) return false;
   if (filter === "image" && !isImageItem(item)) return false;
   if (filter === "favorites" && !item.favorite) return false;
+  if (platformKey && platformKey !== "all"
+      && historyPlatformKey(item) !== platformKey) return false;
   const q = normalizeSearch(query);
   if (!q) return true;
   const hay = normalizeSearch([item.filename, item.title, item.platform].filter(Boolean).join(" "));
@@ -316,6 +471,78 @@ function historyCounts(h) {
   };
 }
 let historyFilter = "all";
+let historyPlatform = "all";
+let historySort = ["newest", "oldest", "largest", "smallest"]
+  .includes(lsGet(LS.historySort, "newest")) ? lsGet(LS.historySort, "newest") : "newest";
+if (els.historySort) {
+  els.historySort.value = historySort;
+  els.historySort.addEventListener("change", () => {
+    historySort = els.historySort.value;
+    lsSet(LS.historySort, historySort);
+    renderHistory();
+  });
+}
+function renderPlatformChips(h) {
+  if (!els.platformChips) return;
+  const present = presentPlatformKeys(h);
+  if (historyPlatform !== "all" && !present.includes(historyPlatform)) {
+    historyPlatform = "all"; // منصة اختفت من السجل: نرجع للكل
+  }
+  const counts = {};
+  h.forEach((item) => {
+    const key = historyPlatformKey(item);
+    counts[key] = (counts[key] || 0) + 1;
+  });
+  els.platformChips.textContent = "";
+  els.platformChips.hidden = !h.length;
+  const makeChip = (key, label, count) => {
+    const chip = document.createElement("button");
+    chip.type = "button";
+    chip.className = "platform-chip" + (historyPlatform === key ? " is-active" : "");
+    chip.dataset.platform = key;
+    chip.setAttribute("aria-pressed", historyPlatform === key ? "true" : "false");
+    chip.textContent = label + " ";
+    const c = document.createElement("span");
+    c.className = "count";
+    c.textContent = "(" + count + ")";
+    chip.appendChild(c);
+    chip.addEventListener("click", () => {
+      historyPlatform = key;
+      renderHistory();
+    });
+    els.platformChips.appendChild(chip);
+  };
+  makeChip("all", "كل المنصات", h.length);
+  present.forEach((key) => makeChip(key, PLATFORM_LABELS[key] || key, counts[key] || 0));
+}
+async function shareHistoryItem(item) {
+  /* نشارك رابط المنشور الأصلي لا الملف: الملف على جهاز المستخدم لا عند الموقع */
+  const url = item && item.url;
+  if (!url) { showToast("ما في رابط أصلي محفوظ لهذه البطاقة."); return; }
+  const action = shareAction({
+    hasShare: typeof navigator !== "undefined" && !!navigator.share,
+    hasClipboard: typeof navigator !== "undefined"
+      && !!(navigator.clipboard && navigator.clipboard.writeText),
+  });
+  if (action === "share") {
+    try {
+      await navigator.share({ title: item.title || item.filename || "نزّلها",
+                              text: item.filename || item.title || "", url });
+      return;
+    } catch (e) {
+      if (e && e.name === "AbortError") return; // المستخدم ألغى بنفسه
+      /* غير ذلك نسقط للنسخ إن أمكن */
+    }
+  }
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    try {
+      await navigator.clipboard.writeText(url);
+      showToast("نُسخ رابط المنشور الأصلي ✓ الصقه وين ما بدك.");
+      return;
+    } catch { /* نسقط للرسالة الصريحة */ }
+  }
+  showToast("المتصفح ما بيدعم المشاركة ولا النسخ هنا — الرابط: " + url);
+}
 function setHistoryFilter(filter) {
   historyFilter = filter;
   document.querySelectorAll(".filter-pill").forEach((b) =>
@@ -339,14 +566,18 @@ function renderHistory() {
   document.querySelectorAll("[data-count]").forEach((el) => {
     el.textContent = counts[el.dataset.count] ? "(" + counts[el.dataset.count] + ")" : "";
   });
+  renderPlatformChips(h);
   const query = els.historySearch.value;
-  const visible = h.map((item, idx) => ({ item, idx }))
-    .filter(({ item }) => historyMatches(item, historyFilter, query));
+  const visible = sortHistoryEntries(
+    h.map((item, idx) => ({ item, idx }))
+      .filter(({ item }) => historyMatches(item, historyFilter, query, historyPlatform)),
+    historySort);
   els.historyList.textContent = "";
   els.historyEmpty.hidden = visible.length > 0;
   if (!visible.length) {
-    els.historyEmpty.textContent = (h.length && normalizeSearch(query))
-      ? "ما لقينا شي بيطابق بحثك — جرّب كلمة تانية."
+    els.historyEmpty.textContent = (h.length && (normalizeSearch(query)
+        || historyPlatform !== "all"))
+      ? "ما لقينا شي بيطابق بحثك وفرزك — جرّب كلمة أو منصة تانية."
       : EMPTY_STATES[historyFilter];
   }
   visible.forEach(({ item, idx }) => {
@@ -404,6 +635,18 @@ function renderHistory() {
       const list = loadHistory(); list.splice(idx, 1); saveHistory(list); renderHistory();
     });
     actions.append(fav, del);
+    if (item.url) {
+      const share = document.createElement("button");
+      share.type = "button"; share.className = "btn btn-ghost btn-small share-btn";
+      share.textContent = "مشاركة الرابط";
+      share.title = "مشاركة رابط المنشور الأصلي (لا الملف)";
+      share.setAttribute("aria-label", "مشاركة رابط المنشور الأصلي");
+      share.addEventListener("click", (e) => {
+        e.stopPropagation();
+        shareHistoryItem(item);
+      });
+      actions.appendChild(share);
+    }
     card.append(body, actions);
     card.title = "إعادة ملء الرابط الأصلي";
     card.addEventListener("click", () => {
@@ -468,6 +711,15 @@ function notifyDone(filename) {
 const queue = [];       // عناصر: {uid,url,quality,status,message,progress,jobId,filename,size,preview}
 let queueSeq = 0;
 let processing = false;
+let lastPersistedQueue = null;
+function persistQueue() {
+  /* روابط المنتظر محفوظة على الجهاز فقط؛ نكتب فقط عند تغيّر فعلي
+     حتى لا نضرب localStorage مع كل تحديث تقدم */
+  const data = serializeQueue(queue);
+  const text = JSON.stringify(data);
+  if (text === lastPersistedQueue) return;
+  if (lsSet(LS.queue, data)) lastPersistedQueue = text;
+}
 
 function enqueueUrls(urls, quality) {
   let added = 0;
@@ -507,7 +759,11 @@ function statusLabel(item) {
   }[item.status] || item.status;
 }
 function renderQueue() {
+  persistQueue();
   els.queueCard.hidden = !queue.length;
+  const waiting = queue.some((i) => i.status === "waiting");
+  if (els.resumeQueueBtn) els.resumeQueueBtn.hidden = !(waiting && !processing);
+  if (els.clearQueueBtn) els.clearQueueBtn.hidden = !waiting;
   els.queueList.textContent = "";
   for (const item of queue) {
     const row = document.createElement("div");
@@ -683,8 +939,47 @@ async function processQueue() {
     }
   } finally {
     processing = false;
+    renderQueue(); // إظهار «استئناف» إن بقي منتظر لسبب ما
   }
 }
+function restorePersistedQueue() {
+  /* قرار: نستعيد المنتظر والمقاطَع كمنتظر ولا نبدأ من تلقاء أنفسنا؛
+     المستخدم يكبس «استئناف القائمة». الجاري عند التحديث لا ندّعي اكتماله:
+     مهمة الخادم قد تكون أكملت أو لا، والمتصفح فقدها، فتُعاد من الأول. */
+  const saved = restoreQueueData(lsGet(LS.queue, []));
+  for (const entry of saved) {
+    const item = {
+      uid: ++queueSeq, url: entry.url, quality: entry.quality,
+      status: "waiting",
+      message: entry.interrupted
+        ? "انقطع عند تحديث الصفحة — اضغط «استئناف القائمة» ليعاد من الأول."
+        : "استُعيد من جلستك السابقة — اضغط «استئناف القائمة» ليكمل.",
+      progress: 0, jobId: null, filename: null, size: null,
+      preview: null, autoTried: false,
+    };
+    queue.push(item);
+    fetchPreviewFor(item);
+  }
+  if (saved.length) {
+    showNotice("رجّعنا " + saved.length + " رابط من قائمة انتظارك السابقة — "
+      + "اضغط «استئناف القائمة» وقت ما بدك، أو «مسح المنتظر» لحذفها.");
+  }
+  renderQueue();
+}
+if (els.resumeQueueBtn) {
+  els.resumeQueueBtn.addEventListener("click", () => { showError(""); processQueue(); });
+}
+if (els.clearQueueBtn) {
+  els.clearQueueBtn.addEventListener("click", () => {
+    for (let i = queue.length - 1; i >= 0; i--) {
+      if (queue[i].status === "waiting") queue.splice(i, 1);
+    }
+    renderQueue();
+    showNotice("مسحنا روابط الانتظار المحفوظة.");
+  });
+}
+/* الاستعادة قبل معالجة رابط المشاركة حتى لا تُدهس القائمة المحفوظة */
+restorePersistedQueue();
 
 function enqueueFromField(clearField) {
   showError(""); showNotice("");

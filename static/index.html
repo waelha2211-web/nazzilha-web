@@ -74,9 +74,17 @@
   </section>
 
   <section class="card" id="queueCard" aria-label="قائمة الانتظار" hidden>
-    <h2 class="section-title">قائمة الانتظار</h2>
+    <div class="section-head">
+      <h2 class="section-title">قائمة الانتظار</h2>
+      <div class="queue-head-actions">
+        <button id="resumeQueueBtn" type="button" class="btn btn-ghost btn-small" hidden>استئناف القائمة ▶</button>
+        <button id="clearQueueBtn" type="button" class="btn btn-ghost btn-small" hidden>مسح المنتظر</button>
+      </div>
+    </div>
     <div id="queueList"></div>
-    <p class="note">تُنفّذ الروابط واحداً تلو الآخر. على آيفون قد يحجب سفاري التنزيلات
+    <p class="note">تُنفّذ الروابط واحداً تلو الآخر، والمنتظر منها محفوظ على جهازك
+      فقط فيبقى بعد تحديث الصفحة أو إغلاقها؛ عند العودة اضغط «استئناف القائمة»
+      حتى يكمل، ولا يبدأ شيء من تلقاء نفسه. على آيفون قد يحجب سفاري التنزيلات
       التلقائية المتعددة، فلكل ملف جاهز زر تنزيل يدوي واضح — نزّله قبل انتهاء
       صلاحيته على الخادم (نحو 15 دقيقة). إذا فتح الملف بالمتصفح، اضغط زر المشاركة
       ثم «حفظ في الملفات»، أو من التنزيلات اختر «حفظ الفيديو» ليصل إلى الصور إن ظهر الخيار.
@@ -96,12 +104,24 @@
       <button type="button" class="filter-pill" data-filter="image">صور <span class="count" data-count="image"></span></button>
       <button type="button" class="filter-pill" data-filter="favorites">المفضلة ♥ <span class="count" data-count="favorites"></span></button>
     </div>
-    <input id="historySearch" class="history-search" type="search" inputmode="search"
-           autocomplete="off" placeholder="ابحث بالاسم أو المنصة…" aria-label="بحث في السجل بالاسم">
+    <div id="platformChips" class="platform-chips" role="group" aria-label="فرز السجل حسب المنصة"></div>
+    <div class="history-tools">
+      <input id="historySearch" class="history-search" type="search" inputmode="search"
+             autocomplete="off" placeholder="ابحث بالاسم أو المنصة…" aria-label="بحث في السجل بالاسم">
+      <label class="sort-label" for="historySort">الترتيب:
+        <select id="historySort" class="history-sort" aria-label="ترتيب السجل">
+          <option value="newest">الأحدث</option>
+          <option value="oldest">الأقدم</option>
+          <option value="largest">الأكبر حجماً</option>
+          <option value="smallest">الأصغر حجماً</option>
+        </select>
+      </label>
+    </div>
     <div id="historyList"></div>
     <p id="historyEmpty" class="empty-state" hidden></p>
-    <p class="note">السجل محفوظ على جهازك فقط ولا يصل إلى الخادم، والملفات نفسها
-      لا تُخزّن هنا؛ النقر على بطاقة يعيد ملء رابطها الأصلي لتحميله من جديد.</p>
+    <p class="note">السجل محفوظ على جهازك فقط (حتى 200 بطاقة) ولا يصل إلى الخادم،
+      والملفات نفسها لا تُخزّن هنا؛ النقر على بطاقة يعيد ملء رابطها الأصلي
+      لتحميله من جديد، وزر «مشاركة الرابط» يشارك رابط المنشور الأصلي لا الملف.</p>
   </section>
 
   <section class="card" id="settingsCard" aria-label="الإعدادات">
@@ -157,6 +177,7 @@
     <p>نزّلها 🌙 صُنعت بحب في دمشق</p>
   </footer>
 </main>
+<p id="toast" class="toast" role="status" hidden></p>
 <script src="app.js" defer></script>
 </body>
 </html>

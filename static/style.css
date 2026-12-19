@@ -233,3 +233,43 @@ section.card { scroll-margin-top: calc(76px + env(safe-area-inset-top)); }
 /* صور وألبومات: جودة معطلة للصور */
 .pills input:disabled + span { opacity: 0.45; cursor: not-allowed; }
 .quality:disabled legend { opacity: 0.6; }
+
+/* شرائح منصات وترتيب ومشاركة وحفظ قائمة (مساواة بالتطبيق) */
+.platform-chips {
+  display: flex; gap: 8px; overflow-x: auto; padding-bottom: 4px;
+  margin-bottom: 10px; -webkit-overflow-scrolling: touch; scrollbar-width: none;
+}
+.platform-chips::-webkit-scrollbar { display: none; }
+.platform-chip {
+  flex: none; font: inherit; font-weight: 700; cursor: pointer;
+  padding: 6px 14px; border-radius: 999px; color: var(--ink);
+  background: rgba(4, 8, 29, 0.55); border: 1px solid rgba(185, 192, 221, 0.4);
+  -webkit-tap-highlight-color: transparent;
+}
+.platform-chip.is-active {
+  background: linear-gradient(180deg, var(--gold-2), var(--gold));
+  color: #231a02; border-color: transparent;
+}
+.platform-chip .count { opacity: 0.75; font-variant-numeric: tabular-nums; }
+.history-tools { display: flex; gap: 8px; align-items: stretch; margin-bottom: 12px; }
+.history-tools .history-search { flex: 1; min-width: 0; margin-bottom: 0; }
+.sort-label {
+  flex: none; display: flex; align-items: center; gap: 6px;
+  color: var(--gold-2); font-weight: 700;
+}
+.history-sort {
+  font: inherit; font-size: 16px; /* يمنع زوم سفاري */
+  padding: 10px 8px; border-radius: 12px; color: var(--ink);
+  border: 1px solid rgba(217, 169, 60, 0.55);
+  background: rgba(4, 8, 29, 0.75);
+}
+.share-btn { white-space: nowrap; }
+.queue-head-actions { display: flex; gap: 8px; flex: none; }
+.toast {
+  position: fixed; z-index: 50;
+  inset-inline: 16px; bottom: calc(16px + env(safe-area-inset-bottom));
+  max-width: 528px; margin: 0 auto; padding: 12px 16px;
+  border-radius: 14px; text-align: center; font-weight: 700;
+  color: #231a02; background: linear-gradient(180deg, #f7d774, var(--gold));
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
+}
