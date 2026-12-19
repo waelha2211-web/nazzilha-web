@@ -15,7 +15,8 @@ const api = new Function(pure + `
   return { PLATFORM_KEYS, PLATFORM_LABELS, historyPlatformKey,
            presentPlatformKeys, HISTORY_LIMIT, trimHistory,
            SORT_OPTIONS, normalizeSort, sortLabel,
-           sortHistoryEntries, serializeQueue, restoreQueueData, shareAction };
+           sortHistoryEntries, serializeQueue, restoreQueueData, shareAction,
+           POLL_MAX_FAILURES, pollFailureDecision, removeQueueItem };
 `)();
 
 let passed = 0;
@@ -147,6 +148,43 @@ check("share action decision", () => {
   assert.strictEqual(api.shareAction({ hasShare: false, hasClipboard: true }), "copy");
   assert.strictEqual(api.shareAction({ hasShare: false, hasClipboard: false }), "none");
   assert.strictEqual(api.shareAction(null), "none");
+});
+
+/* استطلاع حالة المهمة: لا تعليق للأبد (ستوري وائل 2026-12-20) */
+check("poll 404 job-lost fails immediately, never retries", () => {
+  const d = api.pollFailureDecision(404, 1);
+  assert.strictEqual(d.action, "fail");
+  assert.ok(d.message.includes("ما عادت موجودة"));
+});
+check("poll transient failures retry then fail at bound", () => {
+  assert.strictEqual(api.pollFailureDecision(0, 1).action, "retry");
+  assert.strictEqual(
+    api.pollFailureDecision(502, api.POLL_MAX_FAILURES - 1).action, "retry");
+  const d = api.pollFailureDecision(502, api.POLL_MAX_FAILURES);
+  assert.strictEqual(d.action, "fail");
+  assert.ok(d.message.includes("انقطع الاتصال"));
+  assert.ok(api.POLL_MAX_FAILURES >= 5 && api.POLL_MAX_FAILURES <= 30);
+});
+check("failed queue item is not persisted or resurrected", () => {
+  const data = api.serializeQueue([
+    { url: "https://www.instagram.com/stories/x/1/", quality: "best",
+      status: "error" },
+    { url: "https://youtu.be/a", quality: "best", status: "waiting" },
+  ]);
+  assert.deepStrictEqual(data.map((i) => i.url), ["https://youtu.be/a"]);
+});
+
+check("cancel removes stuck item from queue and persistence", () => {
+  const stuck = { url: "https://www.instagram.com/stories/x/1/",
+                  quality: "best", status: "running" };
+  const next = { url: "https://youtu.be/a", quality: "best",
+                 status: "waiting" };
+  const q = [stuck, next];
+  assert.strictEqual(api.removeQueueItem(q, stuck), true);
+  assert.deepStrictEqual(q, [next]); // القائمة تكمل للي بعده
+  assert.deepStrictEqual(api.serializeQueue(q).map((i) => i.url),
+    ["https://youtu.be/a"]); // لا يعود من التخزين بعد تحديث
+  assert.strictEqual(api.removeQueueItem(q, stuck), false); // إلغاء مكرر آمن
 });
 
 console.log(`\n${passed} passed, 0 failed`);

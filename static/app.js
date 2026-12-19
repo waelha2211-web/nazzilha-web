@@ -113,6 +113,7 @@ async function apiJson(path, options) {
   if (!res.ok || (data && data.error)) {
     const err = new Error((data && data.error) || "صار خطأ بالخادم (" + res.status + ")، جرّب مرة تانية.");
     err.definitive = !!(data && data.definitive);
+    err.status = res.status;
     throw err;
   }
   return data || {};
@@ -146,6 +147,7 @@ els.shareAutoToggle.addEventListener("change", () => {
 let previewSeq = 0;
 let previewTimer = null;
 let lastPreview = null; // {url, platform, title, thumbnail, approx_size}
+let lastPreviewError = null; // {url, message} خطأ حاسم من المعاينة (ستوري مقفل مثلاً)
 function kindLabel(kind, count, imageCount, videoCount) {
   if (kind === "gallery") {
     if (videoCount > 0 && imageCount > 0)
@@ -179,7 +181,7 @@ function onUrlChanged() {
       + (urls.length > 1 ? " • " + urls.length + " روابط بالقائمة" : "");
   }
   clearTimeout(previewTimer);
-  if (!u) { previewSeq++; clearPreview(); lastPreview = null; return; }
+  if (!u) { previewSeq++; clearPreview(); lastPreview = null; lastPreviewError = null; return; }
   previewTimer = setTimeout(() => loadPreview(u.href), 450);
 }
 async function loadPreview(url) {
@@ -189,6 +191,7 @@ async function loadPreview(url) {
   try {
     const d = await postJson("/api/preview", { url });
     if (seq !== previewSeq) return;
+    lastPreviewError = null;
     lastPreview = { url, platform: d.platform || null, title: d.title || null,
                     thumbnail: d.thumbnail || null, approx_size: d.approx_size ?? null,
                     kind: d.kind || "video", count: d.count || 1,
@@ -210,6 +213,7 @@ async function loadPreview(url) {
   } catch (e) {
     if (seq !== previewSeq) return;
     lastPreview = null;
+    lastPreviewError = e.definitive ? { url, message: e.message } : null;
     clearPreview();
     els.previewNote.hidden = false;
     /* خطأ حاسم (ستوري/هايلايت مقفل بتسجيل الدخول مثلاً): الرسالة
@@ -412,6 +416,36 @@ function shareAction(env) {
   if (env && env.hasShare) return "share";
   if (env && env.hasClipboard) return "copy";
   return "none";
+}
+/* إزالة عنصر من القائمة فوراً (إلغاء العنصر العالق): يعيد true إن وُجد.
+   الإلغاء المحلي لا ينتظر الخادم أبداً — ملاحظة وائل 2026-12-20
+   «بضغط إلغاء ما بغير شي» على عنصر ستوري عالق في حلقة الاستطلاع. */
+function removeQueueItem(queue, item) {
+  const i = (queue || []).indexOf(item);
+  if (i < 0) return false;
+  queue.splice(i, 1);
+  return true;
+}
+/* قرار استطلاع حالة المهمة عند فشل طلب الحالة:
+   404 يعني المهمة ما عادت على الخادم (أعيد تشغيله/نُشرت نسخة جديدة
+   أثناء التحميل) فإعادة المحاولة عبث وتنتهي فوراً؛ أعطال الاتصال
+   العابرة تُعاد حتى حد واضح ثم فشل صريح، لا تعليق للأبد.
+   (ملاحظة وائل 2026-12-20: ستوري علق «الاتصال متقطع» بلا نهاية) */
+const POLL_MAX_FAILURES = 15;
+function pollFailureDecision(httpStatus, consecutiveFailures) {
+  if (httpStatus === 404) {
+    return { action: "fail", message:
+      "المهمة ما عادت موجودة على الخادم (يمكن أعيد تشغيله أثناء "
+      + "التحميل)، فوقفنا هالمحاولة. اضغط «نزّلها الآن» مرة تانية "
+      + "إذا بدك تعيدها." };
+  }
+  if (consecutiveFailures >= POLL_MAX_FAILURES) {
+    return { action: "fail", message:
+      "انقطع الاتصال بالخادم وما قدرنا نعرف حالة التحميل، "
+      + "فوقفنا هالمحاولة بدل ما تضل معلقة. تأكد من اتصالك "
+      + "وجرّب مرة تانية." };
+  }
+  return { action: "retry", message: "الاتصال متقطع، عم نعيد المحاولة…" };
 }
 /*PURE-END*/
 
@@ -815,6 +849,8 @@ function enqueueUrls(urls, quality) {
       status: "waiting", message: "بالانتظار…", progress: 0,
       jobId: null, filename: null, size: null,
       preview: (lastPreview && lastPreview.url === u.href) ? lastPreview : null,
+      previewError: (lastPreviewError && lastPreviewError.url === u.href)
+        ? lastPreviewError.message : null,
       autoTried: false,
     };
     queue.push(item);
@@ -833,7 +869,11 @@ async function fetchPreviewFor(item) {
                      kind: d.kind || "video", count: d.count || 1,
                     image_count: d.image_count || 0, video_count: d.video_count || 0 };
     renderQueue();
-  } catch { /* المعاينة اختيارية */ }
+  } catch (e) {
+    /* خطأ حاسم من المعاينة (ستوري/خاص/محجوب): يُحفظ ليُنهي العنصر
+       فوراً عند دوره بدل إنشاء مهمة محكوم عليها بالفشل */
+    if (e && e.definitive) item.previewError = e.message;
+  }
 }
 
 function statusLabel(item) {
@@ -916,12 +956,19 @@ function renderQueue() {
     if (item.status === "running") {
       const cancel = document.createElement("button");
       cancel.type = "button"; cancel.className = "btn btn-danger btn-small"; cancel.textContent = "إلغاء";
-      cancel.addEventListener("click", async () => {
-        cancel.disabled = true;
-        item.message = "عم نلغي…"; renderQueue();
+      cancel.addEventListener("click", () => {
+        /* الإلغاء يعمل دائماً وفوراً محلياً: إيقاف الاستطلاع، إزالة
+           العنصر من القائمة والتخزين، والقائمة تكمل للي بعده.
+           إلغاء الخادم أفضل جهد فقط ولا يحجب الواجهة إن علق/لم يرد. */
+        item.cancelRequested = true;
+        item.localTerminal = true;
+        item.status = "canceled";
+        removeQueueItem(queue, item);
+        renderQueue(); // يحفظ القائمة دون العنصر الملغي
+        showNotice("تم إلغاء التحميل وإزالته من القائمة.");
         if (item.jobId) {
-          try { await apiJson("/api/jobs/" + encodeURIComponent(item.jobId) + "/cancel", { method: "POST" }); }
-          catch (e) { item.message = e.message; renderQueue(); }
+          apiJson("/api/jobs/" + encodeURIComponent(item.jobId) + "/cancel",
+            { method: "POST" }).catch(() => { /* أفضل جهد فقط */ });
         }
       });
       actions.appendChild(cancel);
@@ -943,6 +990,11 @@ function renderQueue() {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 async function runItem(item) {
+  if (item.previewError) {
+    /* رسالة حاسمة معروفة من المعاينة: تنتهي فوراً وتتقدم القائمة */
+    item.status = "error"; item.message = item.previewError;
+    renderQueue(); return;
+  }
   item.status = "running";
   item.message = "عم نبلّش…";
   renderQueue();
@@ -956,14 +1008,34 @@ async function runItem(item) {
     item.status = "error"; item.message = e.message; renderQueue();
     return;
   }
+  let pollFailures = 0;
+  const pollStarted = Date.now();
   for (;;) {
+    if (item.localTerminal) return; // أُلغي محلياً (المهمة غير موجودة)
+    if (Date.now() - pollStarted > 12 * 60 * 1000) {
+      item.status = "error";
+      item.message = "طال التحميل أكثر من الحد المتوقع، فوقفنا هالمحاولة "
+        + "بدل ما تضل معلقة. جرّب مرة تانية أو جودة أدنى.";
+      renderQueue(); return;
+    }
     let d;
     try {
       d = await apiJson("/api/jobs/" + encodeURIComponent(id));
-    } catch {
-      item.message = "الاتصال متقطع، عم نعيد المحاولة…";
+      if (item.localTerminal) return; // أُلغي أثناء الطلب: لا سجل ولا رسائل
+      pollFailures = 0;
+    } catch (e) {
+      if (item.localTerminal) return;
+      pollFailures++;
+      const decision = pollFailureDecision(e && e.status, pollFailures);
+      if (decision.action === "fail") {
+        item.status = item.cancelRequested ? "canceled" : "error";
+        item.message = item.cancelRequested
+          ? "تم إلغاء التحميل." : decision.message;
+        renderQueue(); return;
+      }
+      item.message = decision.message;
       renderQueue();
-      await sleep(2000);
+      await sleep(Math.min(2000 + pollFailures * 500, 5000));
       continue;
     }
     const status = d.status || "running";
