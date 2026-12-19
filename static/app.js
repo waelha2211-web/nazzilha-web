@@ -110,7 +110,9 @@ async function apiJson(path, options) {
   let data = null;
   try { data = await res.json(); } catch { /* رد غير JSON */ }
   if (!res.ok || (data && data.error)) {
-    throw new Error((data && data.error) || "صار خطأ بالخادم (" + res.status + ")، جرّب مرة تانية.");
+    const err = new Error((data && data.error) || "صار خطأ بالخادم (" + res.status + ")، جرّب مرة تانية.");
+    err.definitive = !!(data && data.definitive);
+    throw err;
   }
   return data || {};
 }
@@ -209,7 +211,11 @@ async function loadPreview(url) {
     lastPreview = null;
     clearPreview();
     els.previewNote.hidden = false;
-    els.previewNote.textContent = "ما قدرنا نجيب معاينة (" + e.message + ") — فيك تكمل التحميل عادي.";
+    /* خطأ حاسم (ستوري/هايلايت مقفل بتسجيل الدخول مثلاً): الرسالة
+       كما هي، بلا إيحاء أن التحميل سيعمل */
+    els.previewNote.textContent = e.definitive
+      ? e.message
+      : "ما قدرنا نجيب معاينة (" + e.message + ") — فيك تكمل التحميل عادي.";
   }
 }
 els.thumb.addEventListener("error", () => { els.thumb.hidden = true; });

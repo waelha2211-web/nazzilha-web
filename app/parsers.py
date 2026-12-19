@@ -98,8 +98,19 @@ def is_instagram_host(host: str | None) -> bool:
     return h == "instagram.com" or h.endswith(".instagram.com")
 
 
+_IG_USERNAME_RE = re.compile(r"^[A-Za-z0-9._]{1,30}$")
+_IG_MEDIA_ID_RE = re.compile(r"^\d{5,25}$")
+_IG_HIGHLIGHT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{5,32}$")
+
+
 def instagram_kind(url: str) -> str | None:
-    """'reel' أو 'p' أو 'tv' (reels تُطبَّع إلى reel)، أو None."""
+    """'reel'/'p'/'tv'/'story'/'highlight' أو None.
+
+    الستوري: stories/<username>[/<media_id>]، والهايلايت:
+    stories/highlights/<id>. أشكال أخرى (أجزاء زائدة، معرّف غير
+    رقمي للستوري، http، مضيف شبيه) لا تُعرف هنا فتقع في رسالة
+    الروابط المدعومة الصريحة، لا في تخمين.
+    """
     if urlparse(url).scheme != "https" or not is_instagram_host(_host(url)):
         return None
     parts = _path_parts(url)
@@ -109,13 +120,38 @@ def instagram_kind(url: str) -> str | None:
         return "reel"
     if parts[0] in ("p", "tv"):
         return parts[0]
+    if parts[0] == "stories":
+        if len(parts) == 3 and parts[1] == "highlights" \
+                and _IG_HIGHLIGHT_ID_RE.match(parts[2]):
+            return "highlight"
+        if parts[1] != "highlights" \
+                and _IG_USERNAME_RE.match(parts[1]) \
+                and parts[1].strip(".") \
+                and (len(parts) == 2
+                     or (len(parts) == 3
+                         and _IG_MEDIA_ID_RE.match(parts[2]))):
+            return "story"
     return None
 
 
+def instagram_username(url: str) -> str | None:
+    """اسم مستخدم الستوري من الرابط، أو None لغيره (الهايلايت بلا اسم)."""
+    if instagram_kind(url) != "story":
+        return None
+    return _path_parts(url)[1]
+
+
 def instagram_code(url: str) -> str | None:
-    if instagram_kind(url) is None:
+    """رمز المنشور/المعرّف لاسم الملف: كود reel/p/tv، معرّف الستوري
+    الرقمي (أو اسم المستخدم إن غاب)، ومعرّف الهايلايت."""
+    kind = instagram_kind(url)
+    if kind is None:
         return None
     parts = _path_parts(url)
+    if kind == "story":
+        return parts[2] if len(parts) == 3 else parts[1]
+    if kind == "highlight":
+        return parts[2]
     return _safe(parts[1]) if len(parts) >= 2 else None
 
 
@@ -124,13 +160,26 @@ def is_instagram_url(url: str) -> bool:
 
 
 def instagram_canonical_url(url: str) -> str | None:
+    """الرابط القياسي بلا معاملات تتبّع، حافظاً اسم المستخدم والمعرّف."""
     kind, code = instagram_kind(url), instagram_code(url)
     if not kind or not code:
         return None
+    if kind == "story":
+        username = instagram_username(url)
+        parts = _path_parts(url)
+        if len(parts) == 3:
+            return (f"https://www.instagram.com/stories/"
+                    f"{username}/{code}/")
+        return f"https://www.instagram.com/stories/{username}/"
+    if kind == "highlight":
+        return f"https://www.instagram.com/stories/highlights/{code}/"
     return f"https://www.instagram.com/{kind}/{code}/"
 
 
 def instagram_embed_url(url: str) -> str | None:
+    # الستوري والهايلايت بلا صفحة embed (404) — لا تُجرَّب أبداً
+    if instagram_kind(url) not in ("reel", "p", "tv"):
+        return None
     canonical = instagram_canonical_url(url)
     return canonical + "embed/" if canonical else None
 
@@ -165,9 +214,13 @@ def instagram_classify_no_video(
 
     فقط /p/ قد يكون منشور صور؛ /reel/ و/tv/ فيديو بالتعريف وصفحة الريلز
     تحمل دائماً og:image، فغياب الفيديو عنها يعني حجباً لا صورة.
+    الستوري والهايلايت مقفلان بتسجيل الدخول حتى للحسابات العامة،
+    وog:image فيهما صورة الحساب الشخصية — ليست محتوى أبداً.
     """
     if instagram_is_video_kind(kind):
         return "BLOCKED_VIDEO"
+    if kind in ("story", "highlight"):
+        return "LOGIN_WALL"
     if kind == "p" and (_instagram_has_images(page_html)
                          or _instagram_has_images(embed_html)):
         return "PHOTO_POST"
@@ -1841,3 +1894,79 @@ def parse_instagram_images(html: str | None) -> dict:
         "video_children": sum(
             1 for i in media["items"] if i["kind"] == "video"),
     }
+
+
+def parse_instagram_story_media(
+    html: str | None, target_tier: int = 0, audio_only: bool = False,
+) -> dict:
+    """وسائط ستوري/هايلايت المعروضة فعلاً في الصفحة، إن عُرضت أصلاً.
+
+    يعيد {"items": [{"kind","candidate"}...], "thumbnail": url|None}.
+    المصدر الوحيد: مصفوفات video_versions (بدرجة الجودة/MP3) وأكبر
+    مرشحي image_versions2 — أبداً og:image، فهي في صفحة الستوري
+    صورة الحساب الشخصية لا المحتوى (مثبت 2026-12-20: صفحة ستوري
+    حساب عام بلا أي video_versions/image_versions2 وog:image صورة
+    شخصية 240×240). صورة تسبق فيديو مباشرة هي غلافه فلا تُحسب
+    عنصراً مستقلاً (تصلح مصغّراً للمعاينة فقط)، والمكرر بالمسار
+    يُدمج. عدة عناصر معروضة فعلاً (هايلايت) تبقى كلها بالترتيب.
+    """
+    out: dict = {"items": [], "thumbnail": None}
+    if not html:
+        return out
+    events: list[tuple[int, str, Candidate]] = []
+
+    search_from = 0
+    seen_video_sets: set[tuple[str, ...]] = set()
+    while True:
+        key = html.find('"video_versions"', search_from)
+        if key < 0:
+            break
+        search_from = key + len('"video_versions"')
+        open_at = html.find("[", key)
+        if open_at < 0:
+            break
+        close = _matching_bracket(html, open_at, "[", "]")
+        if close < 0:
+            break
+        candidates = _parse_candidate_array(html[open_at:close + 1])
+        if not candidates:
+            continue
+        identity = tuple(sorted(
+            urlparse(c.url).path or c.url for c in candidates))
+        if identity in seen_video_sets:
+            continue
+        seen_video_sets.add(identity)
+        chosen = select_candidate(candidates, target_tier, audio_only)
+        if chosen is not None:
+            events.append((key, "video", chosen))
+
+    search_from = 0
+    seen_image_paths: set[str] = set()
+    while True:
+        key = html.find('"image_versions2"', search_from)
+        if key < 0:
+            break
+        search_from = key + len('"image_versions2"')
+        cand = _image_versions2_candidate(html, key)
+        if cand is None:
+            continue
+        path = urlparse(cand.url).path or cand.url
+        if path in seen_image_paths:
+            continue
+        seen_image_paths.add(path)
+        events.append((key, "image", cand))
+
+    events.sort(key=lambda e: e[0])
+    items: list[dict] = []
+    for index, (_pos, kind, cand) in enumerate(events):
+        if kind == "image" and index + 1 < len(events) \
+                and events[index + 1][1] == "video":
+            # غلاف الفيديو التالي، لا صورة مستقلة
+            if out["thumbnail"] is None:
+                out["thumbnail"] = cand.url
+            continue
+        items.append({"kind": kind, "candidate": cand})
+        if kind == "image" and out["thumbnail"] is None:
+            out["thumbnail"] = cand.url
+    out["items"] = items
+    return out

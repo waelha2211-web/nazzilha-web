@@ -346,11 +346,91 @@ def _instagram_video_markers(html: str) -> bool:
             or '"video_versions"' in html)
 
 
+_INSTAGRAM_STORY_LOGIN = (
+    "ستوري إنستغرام ما بينعرض إلا بتسجيل دخول، فما منقدر ننزّله "
+    "مباشرة. الستوري بيختفي بعد 24 ساعة؛ إذا صاحبه ثبّته بهايلايت "
+    "أو نشره ريلز/بوست ابعت رابطه ومننزّله."
+)
+_INSTAGRAM_HIGHLIGHT_LOGIN = (
+    "هايلايت إنستغرام ما بينعرض إلا بتسجيل دخول، فما منقدر ننزّله "
+    "مباشرة. إذا صاحبه نشره ريلز/بوست ابعت رابطه ومننزّله."
+)
+
+
+def instagram_story_message(kind: str | None) -> str:
+    return (_INSTAGRAM_HIGHLIGHT_LOGIN if kind == "highlight"
+            else _INSTAGRAM_STORY_LOGIN)
+
+
+def _fetch_instagram_story_page(
+    url: str, is_canceled: CancelFn,
+) -> Page:
+    """صفحة الستوري/الهايلايت مرة واحدة (بلا embed: يرد 404).
+
+    404/طلب تسجيل الدخول هنا معناهما العملي واحد — المحتوى مقفل
+    أو منتهٍ — فيُقال صراحة برسالة الستوري/الهايلايت نفسها. أعطال
+    الاتصال العابرة تبقى كما هي لتُعاد المحاولة.
+    """
+    canonical = parsers.instagram_canonical_url(url) or url
+    try:
+        return fetch_page(canonical, parsers.is_instagram_host,
+                          "إنستغرام", is_canceled=is_canceled)
+    except CanceledError:
+        raise
+    except UserError as exc:
+        if "غير موجود" in exc.message or "تسجيل الدخول" in exc.message:
+            raise DefinitiveError(
+                instagram_story_message(parsers.instagram_kind(url))
+            ) from None
+        raise
+
+
+def _resolve_instagram_story(
+    url: str, quality: str, is_canceled: CancelFn,
+) -> Resolved:
+    """ستوري/هايلايت: الوسائط المعروضة فعلاً فقط، وإلا رسالة صريحة.
+
+    إنستغرام لا يعرض الستوري مجهولاً حتى للحسابات العامة (مثبت
+    2026-12-20)، وog:image في صفحته صورة الحساب الشخصية فلا
+    تُسلَّم أبداً. إن عُرضت وسائط يوماً ما (video_versions أو
+    image_versions2) تُنزَّل كالمعتاد: فيديو بالجودة/MP3، صورة
+    مفردة، أو عدة عناصر ZIP واحداً.
+    """
+    kind = parsers.instagram_kind(url)
+    code = parsers.instagram_code(url) or "story"
+    username = parsers.instagram_username(url)
+    if kind == "highlight":
+        stem = f"Instagram-highlight-{code}"
+    elif username and code != username:
+        stem = f"Instagram-story-{username}-{code}"
+    else:
+        stem = f"Instagram-story-{username or code}"
+    page = _fetch_instagram_story_page(url, is_canceled)
+    media = parsers.parse_instagram_story_media(
+        page.html, QUALITY_TIERS.get(quality, 0), quality == "mp3")
+    items = media["items"]
+    if not items:
+        raise DefinitiveError(instagram_story_message(kind))
+    if len(items) == 1 and items[0]["kind"] == "video":
+        return Resolved(items[0]["candidate"], page.final_url, stem,
+                        "إنستغرام", thumbnail=media["thumbnail"])
+    if len(items) == 1:
+        return Resolved(
+            None, page.final_url, stem, "إنستغرام", kind="image",
+            images=[items[0]["candidate"]],
+            thumbnail=media["thumbnail"])
+    return Resolved(
+        None, page.final_url, stem, "إنستغرام", kind="gallery",
+        items=items, thumbnail=media["thumbnail"])
+
+
 def resolve_instagram(url: str, quality: str, is_canceled: CancelFn) -> Resolved:
     canonical = parsers.instagram_canonical_url(url)
     code = parsers.instagram_code(url)
     if not canonical or not code:
         raise UserError("رابط إنستغرام هذا غير مدعوم؛ الصق رابط ريلز أو منشور فيديو عام.")
+    if parsers.instagram_kind(url) in ("story", "highlight"):
+        return _resolve_instagram_story(url, quality, is_canceled)
     stem = f"Instagram-{code}"
     page = fetch_page(canonical, parsers.is_instagram_host, "إنستغرام",
                       is_canceled=is_canceled)
@@ -794,6 +874,33 @@ def native_preview(url: str) -> dict:
             "thumbnail": parsers.parse_likee_thumbnail(page.html),
             "duration": None,
             "approx_size": None,
+        }
+    if parsers.instagram_kind(url) in ("story", "highlight"):
+        # بلا وسائط معروضة: خطأ صريح برسالة تسجيل الدخول نفسها،
+        # ولا مصغّر من og:image (صورة الحساب الشخصية لا المحتوى)
+        kind = parsers.instagram_kind(url)
+        page = _fetch_instagram_story_page(url, lambda: False)
+        media = parsers.parse_instagram_story_media(page.html)
+        items = media["items"]
+        if not items:
+            raise DefinitiveError(instagram_story_message(kind))
+        image_count = sum(1 for i in items if i["kind"] == "image")
+        video_count = len(items) - image_count
+        username = parsers.instagram_username(url)
+        title = ("هايلايت إنستغرام" if kind == "highlight"
+                 else "ستوري إنستغرام"
+                 + (f" @{username}" if username else ""))
+        return {
+            "platform": "إنستغرام",
+            "title": title,
+            "thumbnail": media["thumbnail"],
+            "duration": None,
+            "approx_size": None,
+            "kind": ("gallery" if len(items) > 1
+                     else items[0]["kind"]),
+            "count": len(items),
+            "image_count": image_count,
+            "video_count": video_count,
         }
     if parsers.is_threads_url(url):
         page_url, host_check, platform = url, parsers.is_threads_host, "ثريدز"

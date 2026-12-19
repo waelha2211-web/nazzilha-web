@@ -144,7 +144,13 @@ async def security_headers(request: Request, call_next):
 
 @app.exception_handler(UserError)
 async def user_error_handler(_request: Request, exc: UserError):
-    return JSONResponse({"error": exc.message}, status_code=exc.status_code)
+    # definitive: لا تنفع طريقة بديلة (ستوري مقفل بتسجيل الدخول مثلاً)
+    # فتعرض الواجهة الرسالة كما هي دون «فيك تكمل التحميل عادي»
+    return JSONResponse(
+        {"error": exc.message,
+         "definitive": isinstance(exc, DefinitiveError)},
+        status_code=exc.status_code,
+    )
 
 
 @app.exception_handler(RequestValidationError)
@@ -519,9 +525,12 @@ def _run_job(job: Job) -> None:
             except native.InstagramBlocked:
                 resolved = None
             except DefinitiveError:
+                # يشمل الستوري/الهايلايت المقفل بتسجيل الدخول: رسالة
+                # صريحة، ولا محاولة yt-dlp بعده أبداً
                 raise
             except UserError:
                 if not parsers.instagram_is_video_kind(parsers.instagram_kind(url)):
+                    # /p/ والستوري/الهايلايت: لا yt-dlp احتياطاً
                     raise
                 resolved = None  # ريلز رفضه الزاحف: جرّب yt-dlp قبل إعلان الحجب
             if resolved is not None:
@@ -752,7 +761,9 @@ def _run_job(job: Job) -> None:
         elif parsers.is_instagram_host(_hostname(url)):
             raise DefinitiveError(
                 "روابط إنستغرام المدعومة هي الريلز ومنشورات الفيديو "
-                "والصور والألبومات العامة، لا صفحات الحسابات أو القصص."
+                "والصور والألبومات العامة، لا صفحات الحسابات. "
+                "والستوري والهايلايت ما بينعرضوا إلا بتسجيل دخول، "
+                "فما منقدر ننزّلهم مباشرة."
             )
         elif parsers.is_threads_host(_hostname(url)):
             raise DefinitiveError(
@@ -883,7 +894,8 @@ def _preview_sync(url: str) -> dict:
     if parsers.is_instagram_host(_hostname(url)):
         raise DefinitiveError(
             "روابط إنستغرام المدعومة هي الريلز ومنشورات الفيديو "
-            "والصور والألبومات العامة."
+            "والصور والألبومات العامة. والستوري والهايلايت ما "
+            "بينعرضوا إلا بتسجيل دخول، فما منقدر ننزّلهم مباشرة."
         )
     if parsers.is_threads_host(_hostname(url)):
         raise DefinitiveError("روابط ثريدز المدعومة هي منشورات الفيديو العامة.")
