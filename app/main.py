@@ -1,0 +1,502 @@
+"""خدمة «نزّلها» ويب — خلفية FastAPI.
+
+عقد API ثابت للواجهة في static/:
+  GET  /healthz
+  POST /api/preview            {"url"} -> بيانات معاينة أو {"error": عربي}
+  POST /api/jobs               {"url","quality"} -> {"id"}
+  GET  /api/jobs/{id}          -> حالة/تقدم/رسالة/اسم ملف
+  POST /api/jobs/{id}/cancel   -> {"ok": true}
+  GET  /api/jobs/{id}/file     -> تنزيل الملف ثم حذفه
+  GET  /                       -> static/index.html
+
+لا تخزين دائم: المهام في الذاكرة والملفات في مجلد مؤقت يُنظَّف تلقائياً،
+ولا روابط CDN موقعة في الردود أو السجلات.
+"""
+from __future__ import annotations
+
+import logging
+import mimetypes
+import shutil
+import threading
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Literal
+
+from fastapi import FastAPI, Request
+from fastapi.concurrency import run_in_threadpool
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse
+from pydantic import BaseModel
+from starlette.background import BackgroundTask
+
+from . import engine, native, parsers
+from .icons import ensure_icons
+from .config import SETTINGS
+from .security import (
+    CanceledError,
+    DefinitiveError,
+    RateLimiter,
+    UserError,
+    clean_filename,
+    client_ip,
+    strip_urls,
+    validate_public_url,
+)
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+log = logging.getLogger("nazzilha")
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+STATIC_DIR = PROJECT_ROOT / "static"
+
+# الأيقونات تُولَّد من الأصل النصي assets/icon-512.png.b64 (لا ثنائيات في المستودع)
+ensure_icons()
+
+preview_limiter = RateLimiter(SETTINGS.rate_limit_previews_per_hour)
+job_limiter = RateLimiter(SETTINGS.rate_limit_jobs_per_hour)
+executor = ThreadPoolExecutor(
+    max_workers=SETTINGS.max_concurrent_jobs, thread_name_prefix="nazzilha-job"
+)
+
+
+# --------------------------------------------------------------------- jobs
+
+@dataclass
+class Job:
+    id: str
+    url: str
+    quality: str
+    status: str = "queued"  # queued|running|done|error|canceled
+    progress: float = 0.0
+    message: str = "في قائمة الانتظار…"
+    filename: str | None = None
+    error: str | None = None
+    file_path: Path | None = None
+    dir_path: Path | None = None
+    created_at: float = field(default_factory=time.monotonic)
+    finished_at: float | None = None
+    cancel_event: threading.Event = field(default_factory=threading.Event)
+
+
+_jobs: dict[str, Job] = {}
+_jobs_lock = threading.Lock()
+
+
+def _get_job(job_id: str) -> Job | None:
+    with _jobs_lock:
+        return _jobs.get(job_id)
+
+
+def _delete_job(job_id: str) -> None:
+    with _jobs_lock:
+        job = _jobs.pop(job_id, None)
+    if job and job.dir_path:
+        shutil.rmtree(job.dir_path, ignore_errors=True)
+
+
+def _cleanup_loop() -> None:
+    """حذف المهام المنتهية وملفاتها بعد انتهاء الصلاحية القصيرة."""
+    while True:
+        time.sleep(30)
+        now = time.monotonic()
+        with _jobs_lock:
+            expired = [
+                job.id for job in _jobs.values()
+                if job.finished_at is not None
+                and now - job.finished_at > SETTINGS.file_ttl_seconds
+            ]
+        for job_id in expired:
+            _delete_job(job_id)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    SETTINGS.tmp_dir.mkdir(parents=True, exist_ok=True)
+    # بقايا تشغيل سابق (مهام في الذاكرة ضاعت أصلاً) تُحذف عند الإقلاع
+    for child in SETTINGS.tmp_dir.iterdir():
+        if child.is_dir():
+            shutil.rmtree(child, ignore_errors=True)
+        else:
+            child.unlink(missing_ok=True)
+    threading.Thread(target=_cleanup_loop, daemon=True, name="nazzilha-cleanup").start()
+    log.info("nazzilha-web ready (ffmpeg=%s)", bool(engine.ffmpeg_exe()))
+    yield
+
+
+app = FastAPI(title="نزّلها", docs_url=None, redoc_url=None, lifespan=lifespan)
+
+
+@app.middleware("http")
+async def security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    return response
+
+
+@app.exception_handler(UserError)
+async def user_error_handler(_request: Request, exc: UserError):
+    return JSONResponse({"error": exc.message}, status_code=exc.status_code)
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_handler(_request: Request, _exc: RequestValidationError):
+    return JSONResponse(
+        {"error": "بيانات غير صالحة؛ تأكد من الرابط والجودة المطلوبة."},
+        status_code=422,
+    )
+
+
+# --------------------------------------------------------------- job runner
+
+def _set_progress(job: Job, percent: float, message: str) -> None:
+    job.progress = max(0.0, min(100.0, percent))
+    if message:
+        job.message = message
+
+
+def _finish(job: Job, status: str, message: str, error: str | None = None) -> None:
+    job.status = status
+    job.message = message
+    job.error = error
+    job.finished_at = time.monotonic()
+    job.url = ""  # لا نحتفظ بالرابط بعد انتهاء المهمة
+
+
+def _native_download(job: Job, resolved: native.Resolved, deadline: float) -> tuple[Path, str, str]:
+    """تنزيل ملف CDN مباشر + MP3/تمويه سناب عند الحاجة. يعيد (ملف، اسم، ملاحظة)."""
+    assert job.dir_path is not None
+    cand = resolved.candidate
+    if cand.width and cand.height:
+        _set_progress(job, 2, f"لقيت الفيديو ({cand.width}×{cand.height}). جارٍ التحميل…")
+    else:
+        _set_progress(job, 2, "لقيت الفيديو. جارٍ التحميل…")
+    raw = job.dir_path / "media.mp4"
+    native.download_direct(
+        cand, resolved.referer, raw, resolved.platform,
+        lambda p, m: _set_progress(job, p, m),
+        job.cancel_event.is_set, deadline,
+    )
+    _, _, duration = engine.probe_media(raw)
+    if duration and duration > SETTINGS.max_duration_seconds:
+        raise UserError(
+            f"مدة الفيديو أطول من الحد المسموح "
+            f"({SETTINGS.max_duration_seconds // 60} دقيقة)."
+        )
+    if job.quality == "mp3":
+        _set_progress(job, 99, "جارٍ استخراج الصوت…")
+        mp3 = job.dir_path / "media.mp3"
+        engine.extract_mp3(raw, mp3, job.cancel_event.is_set, deadline)
+        raw.unlink(missing_ok=True)
+        return mp3, clean_filename(resolved.stem, "mp3"), ""
+
+    note = ""
+    output = raw
+    if resolved.platform == "سناب شات":
+        _set_progress(job, 95, "عم موّه علامة سناب…")
+        blurred = job.dir_path / "media-blurred.mp4"
+        try:
+            engine.blur_snapchat_watermark(
+                raw, blurred, job.cancel_event.is_set, deadline,
+                target_tier=engine.QUALITY_TIERS.get(job.quality, 0),
+            )
+            output = blurred
+            raw.unlink(missing_ok=True)
+        except CanceledError:
+            raise
+        except UserError:
+            # فشل التمويه لا يُفشل التحميل: يُسلَّم الأصلي مع تنبيه صريح
+            blurred.unlink(missing_ok=True)
+            note = "تعذر تمويه علامة سناب هذه المرة، فالملف هو الأصلي بعلامته."
+    return output, clean_filename(resolved.stem, "mp4"), note
+
+
+def _run_job(job: Job) -> None:
+    if job.cancel_event.is_set():
+        _finish(job, "canceled", "تم إلغاء التحميل.")
+        if job.dir_path:
+            shutil.rmtree(job.dir_path, ignore_errors=True)
+        return
+    job.status = "running"
+    job.message = "جارٍ جلب معلومات الفيديو…"
+    deadline = time.monotonic() + SETTINGS.job_timeout_seconds
+    url, quality = job.url, job.quality
+    try:
+        assert job.dir_path is not None
+        job.dir_path.mkdir(parents=True, exist_ok=True)
+        note = ""
+        if parsers.is_threads_url(url):
+            resolved = native.resolve_threads(url, quality, job.cancel_event.is_set)
+            output, filename, note = _native_download(job, resolved, deadline)
+        elif parsers.is_instagram_url(url):
+            try:
+                resolved = native.resolve_instagram(url, quality, job.cancel_event.is_set)
+            except native.InstagramBlocked:
+                resolved = None
+            except DefinitiveError:
+                raise
+            except UserError:
+                if not parsers.instagram_is_video_kind(parsers.instagram_kind(url)):
+                    raise
+                resolved = None  # ريلز رفضه الزاحف: جرّب yt-dlp قبل إعلان الحجب
+            if resolved is not None:
+                output, filename, note = _native_download(job, resolved, deadline)
+            else:
+                _set_progress(job, 2, "عم جرّب طريقة تانية…")
+                try:
+                    output, title = engine.ytdlp_download(
+                        url, quality, job.dir_path,
+                        lambda p, m: _set_progress(job, p, m),
+                        job.cancel_event.is_set, deadline,
+                    )
+                except (CanceledError, DefinitiveError):
+                    raise
+                except UserError:
+                    what = "هالريلز" if parsers.instagram_kind(url) == "reel" else "هالفيديو"
+                    raise UserError(
+                        f"إنستغرام حاجب {what} عن التحميل المباشر حالياً؛ بعض "
+                        "الريلز والفيديوهات تحتاج تسجيل دخول أو إعدادات صاحبها "
+                        "تمنع التحميل. جرّب رابطاً آخر."
+                    ) from None
+                filename = clean_filename(
+                    title or f"Instagram-{parsers.instagram_code(url) or 'video'}",
+                    output.suffix.lstrip(".") or "mp4",
+                )
+        elif parsers.is_snapchat_url(url):
+            if parsers.snapchat_is_account_url(url):
+                raise DefinitiveError(
+                    "هذا رابط حساب سناب شات للإضافة أو المتابعة، وليس رابط "
+                    "فيديو. الصق رابط فيديو Spotlight عام."
+                )
+            if not parsers.snapchat_is_video_url(url):
+                raise DefinitiveError(
+                    "روابط سناب شات المدعومة هي فيديوهات Spotlight العامة "
+                    "فقط. الستوري أو المحتوى الخاص/المنتهي لا يمكن تحميله."
+                )
+            try:
+                resolved = native.resolve_snapchat(url, job.cancel_event.is_set)
+            except DefinitiveError:
+                raise
+            except UserError:
+                resolved = None  # فشل جلب غير حاسم: جرّب yt-dlp
+            if resolved is not None:
+                output, filename, note = _native_download(job, resolved, deadline)
+            else:
+                _set_progress(job, 2, "عم جرّب طريقة تانية…")
+                try:
+                    output, title = engine.ytdlp_download(
+                        url, quality, job.dir_path,
+                        lambda p, m: _set_progress(job, p, m),
+                        job.cancel_event.is_set, deadline,
+                    )
+                except (CanceledError, DefinitiveError):
+                    raise
+                except UserError:
+                    raise UserError(
+                        "تعذر تحميل فيديو سناب شات هذا؛ قد يكون خاصاً أو "
+                        "منتهياً أو بلا نسخة عامة. جرّب رابط Spotlight عام آخر."
+                    ) from None
+                filename = clean_filename(
+                    title or "Snapchat-video", output.suffix.lstrip(".") or "mp4"
+                )
+        elif parsers.is_instagram_host(_hostname(url)):
+            raise DefinitiveError(
+                "روابط إنستغرام المدعومة هي الريلز ومنشورات الفيديو العامة، "
+                "لا صفحات الحسابات أو القصص."
+            )
+        elif parsers.is_threads_host(_hostname(url)):
+            raise DefinitiveError(
+                "روابط ثريدز المدعومة هي منشورات الفيديو العامة؛ الصق رابط منشور محدد."
+            )
+        else:
+            output, title = engine.ytdlp_download(
+                url, quality, job.dir_path,
+                lambda p, m: _set_progress(job, p, m),
+                job.cancel_event.is_set, deadline,
+            )
+            filename = clean_filename(
+                title or f"{engine.platform_label(url)}-video",
+                output.suffix.lstrip(".") or "mp4",
+            )
+
+        if job.cancel_event.is_set():
+            raise CanceledError()
+        if not output.is_file() or output.stat().st_size == 0:
+            raise UserError("انتهى التحميل دون ملف ناتج، حاول مرة أخرى.")
+        if output.stat().st_size > SETTINGS.max_file_bytes:
+            raise UserError(
+                f"حجم الفيديو أكبر من الحد المسموح "
+                f"({SETTINGS.max_file_bytes // (1024*1024)}MB)، جرّب جودة أدنى."
+            )
+        # إبقاء الملف النهائي وحده في مجلد المهمة
+        for child in job.dir_path.iterdir():
+            if child != output and child.is_file():
+                child.unlink(missing_ok=True)
+        job.file_path = output
+        job.filename = filename
+        job.progress = 100.0
+        _finish(job, "done", note or "تم التحميل، الملف جاهز للتنزيل.")
+        log.info("job %s done", job.id[:8])
+    except CanceledError:
+        if job.dir_path:
+            shutil.rmtree(job.dir_path, ignore_errors=True)
+        _finish(job, "canceled", "تم إلغاء التحميل.")
+    except UserError as exc:
+        if job.dir_path:
+            shutil.rmtree(job.dir_path, ignore_errors=True)
+        _finish(job, "error", exc.message, error=exc.message)
+    except Exception as exc:  # noqa: BLE001 - لا تسريب تفاصيل أو روابط للمستخدم
+        log.warning("job %s failed: %s %s", job.id[:8], type(exc).__name__,
+                    strip_urls(str(exc))[:200])
+        if job.dir_path:
+            shutil.rmtree(job.dir_path, ignore_errors=True)
+        msg = "صار خطأ غير متوقع أثناء التحميل، حاول مرة أخرى بعد قليل."
+        _finish(job, "error", msg, error=msg)
+
+
+def _hostname(url: str) -> str | None:
+    from urllib.parse import urlparse
+
+    return urlparse(url).hostname
+
+
+# --------------------------------------------------------------------- API
+
+class PreviewRequest(BaseModel):
+    url: str
+
+
+class JobRequest(BaseModel):
+    url: str
+    quality: Literal["best", "1080", "720", "360", "mp3"] = "best"
+
+
+@app.get("/healthz")
+async def healthz():
+    return {"ok": True}
+
+
+def _preview_sync(url: str) -> dict:
+    url = validate_public_url(url)
+    if parsers.is_snapchat_url(url):
+        if parsers.snapchat_is_account_url(url):
+            raise DefinitiveError(
+                "هذا رابط حساب سناب شات للإضافة أو المتابعة، وليس رابط فيديو. "
+                "الصق رابط فيديو Spotlight عام."
+            )
+        if not parsers.snapchat_is_video_url(url):
+            raise DefinitiveError(
+                "روابط سناب شات المدعومة هي فيديوهات Spotlight العامة فقط."
+            )
+        return native.native_preview(url)
+    if parsers.is_threads_url(url) or parsers.is_instagram_url(url):
+        return native.native_preview(url)
+    if parsers.is_instagram_host(_hostname(url)):
+        raise DefinitiveError(
+            "روابط إنستغرام المدعومة هي الريلز ومنشورات الفيديو العامة."
+        )
+    if parsers.is_threads_host(_hostname(url)):
+        raise DefinitiveError("روابط ثريدز المدعومة هي منشورات الفيديو العامة.")
+    return engine.ytdlp_preview(url)
+
+
+@app.post("/api/preview")
+async def preview(body: PreviewRequest, request: Request):
+    preview_limiter.check(client_ip(request, SETTINGS.trust_proxy))
+    return await run_in_threadpool(_preview_sync, body.url)
+
+
+@app.post("/api/jobs")
+async def create_job(body: JobRequest, request: Request):
+    job_limiter.check(client_ip(request, SETTINGS.trust_proxy))
+    url = await run_in_threadpool(validate_public_url, body.url)
+    with _jobs_lock:
+        queued = sum(1 for j in _jobs.values() if j.status == "queued")
+        running = sum(1 for j in _jobs.values() if j.status == "running")
+        if queued >= SETTINGS.max_queued_jobs or (
+            running >= SETTINGS.max_concurrent_jobs
+            and queued >= SETTINGS.max_queued_jobs
+        ):
+            raise UserError(
+                "الخدمة مشغولة الآن وقائمة الانتظار ممتلئة، جرّب بعد دقيقة.",
+                status_code=503,
+            )
+        job_id = uuid.uuid4().hex
+        job = Job(
+            id=job_id, url=url, quality=body.quality,
+            dir_path=SETTINGS.tmp_dir / job_id,
+        )
+        _jobs[job_id] = job
+    executor.submit(_run_job, job)
+    return {"id": job_id}
+
+
+@app.get("/api/jobs/{job_id}")
+async def job_status(job_id: str):
+    job = _get_job(job_id)
+    if job is None:
+        raise UserError("المهمة غير موجودة أو انتهت صلاحيتها.", status_code=404)
+    return {
+        "status": job.status,
+        "progress": round(job.progress),
+        "message": job.message,
+        "filename": job.filename,
+        "error": job.error,
+    }
+
+
+@app.post("/api/jobs/{job_id}/cancel")
+async def cancel_job(job_id: str):
+    job = _get_job(job_id)
+    if job is None:
+        raise UserError("المهمة غير موجودة أو انتهت صلاحيتها.", status_code=404)
+    if job.status in ("queued", "running"):
+        job.cancel_event.set()
+        if job.status == "queued":
+            _finish(job, "canceled", "تم إلغاء التحميل.")
+    return {"ok": True}
+
+
+@app.get("/api/jobs/{job_id}/file")
+async def job_file(job_id: str):
+    job = _get_job(job_id)
+    if job is None:
+        raise UserError("المهمة غير موجودة أو انتهت صلاحيتها.", status_code=404)
+    if job.status != "done" or job.file_path is None or not job.file_path.is_file():
+        raise UserError("الملف غير جاهز بعد أو انتهت صلاحيته.", status_code=409)
+    media_type = mimetypes.guess_type(job.filename or "")[0] or "application/octet-stream"
+    # بعد التسليم يُحذف الملف والمهمة نهائياً
+    return FileResponse(
+        job.file_path,
+        media_type=media_type,
+        filename=job.filename or "nazzilha-video.mp4",
+        background=BackgroundTask(_delete_job, job_id),
+    )
+
+
+# ------------------------------------------------------------------- static
+
+@app.get("/")
+async def index():
+    index_file = STATIC_DIR / "index.html"
+    if index_file.is_file():
+        return FileResponse(index_file, media_type="text/html; charset=utf-8")
+    return JSONResponse(
+        {"error": "الواجهة غير جاهزة بعد."}, status_code=503
+    )
+
+
+@app.get("/{path:path}")
+async def static_files(path: str):
+    if path.startswith("api/") or path == "healthz":
+        return JSONResponse({"error": "غير موجود."}, status_code=404)
+    candidate = (STATIC_DIR / path).resolve()
+    if STATIC_DIR.resolve() not in candidate.parents and candidate != STATIC_DIR.resolve():
+        return JSONResponse({"error": "غير موجود."}, status_code=404)
+    if candidate.is_file():
+        return FileResponse(candidate)
+    return JSONResponse({"error": "غير موجود."}, status_code=404)

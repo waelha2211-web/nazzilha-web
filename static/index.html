@@ -1,0 +1,105 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>نزّلها — تحميل الفيديو بسهولة</title>
+<meta name="description" content="نزّلها: الصق رابط الفيديو ونزّله على هاتفك بجودة تختارها أو صوت MP3.">
+<meta name="theme-color" content="#07102e">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="نزّلها">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/favicon.ico" sizes="any">
+<link rel="icon" type="image/png" sizes="32x32" href="icons/favicon-32.png">
+<link rel="icon" type="image/png" sizes="16x16" href="icons/favicon-16.png">
+<link rel="apple-touch-icon" sizes="180x180" href="icons/apple-touch-icon.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main class="wrap">
+  <header class="hero">
+    <img class="logo" src="icons/icon-192.png" alt="أيقونة نزّلها" width="96" height="96">
+    <h1>نزّلها</h1>
+    <p class="tagline">الصق رابط الفيديو… وخليه عندك على الهاتف 🌙</p>
+  </header>
+
+  <section class="card" aria-label="تحميل فيديو">
+    <label class="field-label" for="url">رابط الفيديو</label>
+    <div class="url-row">
+      <input id="url" type="url" inputmode="url" autocomplete="off" autocapitalize="off"
+             spellcheck="false" dir="ltr" placeholder="https://…">
+      <button id="pasteBtn" type="button" class="btn btn-ghost">لصق</button>
+    </div>
+    <p id="platform" class="platform" hidden></p>
+
+    <div id="preview" class="preview" hidden>
+      <img id="previewThumb" alt="" hidden>
+      <div class="preview-body">
+        <p id="previewTitle" class="preview-title" hidden></p>
+        <p class="preview-meta">
+          <span id="previewDuration" hidden></span>
+          <span id="previewSize" hidden></span>
+        </p>
+      </div>
+    </div>
+    <p id="previewNote" class="note" hidden></p>
+
+    <fieldset class="quality">
+      <legend>الجودة</legend>
+      <div class="pills" id="qualityPills">
+        <label><input type="radio" name="quality" value="best" checked><span>أفضل جودة</span></label>
+        <label><input type="radio" name="quality" value="1080"><span>1080</span></label>
+        <label><input type="radio" name="quality" value="720"><span>720</span></label>
+        <label><input type="radio" name="quality" value="360"><span>360</span></label>
+        <label><input type="radio" name="quality" value="mp3"><span>MP3 صوت</span></label>
+      </div>
+    </fieldset>
+
+    <button id="downloadBtn" type="button" class="btn btn-main">نزّلها الآن ⬇</button>
+
+    <div id="job" class="job" hidden>
+      <div class="progress-track" role="progressbar" aria-label="تقدم التحميل"
+           aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="progressTrack">
+        <div id="progressBar" class="progress-bar"></div>
+      </div>
+      <p class="job-line">
+        <span id="jobMessage">عم نجهّز التحميل…</span>
+        <span id="jobPercent" class="percent"></span>
+      </p>
+      <button id="cancelBtn" type="button" class="btn btn-danger" hidden>إلغاء التحميل</button>
+      <a id="fileBtn" class="btn btn-main" href="#" download hidden>تنزيل الملف على الهاتف ⬇</a>
+      <p id="fileName" class="note" dir="auto" hidden></p>
+      <p id="iosHint" class="note" hidden>على آيفون: إذا فتح الملف بالمتصفح، اضغط زر المشاركة ثم «حفظ في الملفات»،
+        أو من التنزيلات اضغط الملف واختر «حفظ الفيديو» ليصل إلى الصور إن ظهر الخيار.</p>
+    </div>
+
+    <p id="error" class="error" role="alert" hidden></p>
+  </section>
+
+  <section class="card info">
+    <h2>كيف بتشتغل؟</h2>
+    <ol>
+      <li>انسخ رابط الفيديو من التطبيق (مشاركة ← نسخ الرابط).</li>
+      <li>الصقه هنا واختر الجودة.</li>
+      <li>اضغط «نزّلها الآن» وانتظر حتى يجهز الملف.</li>
+    </ol>
+    <h2>خلّيها على شاشتك الرئيسية</h2>
+    <p><strong>آيفون (سفاري):</strong> زر المشاركة ⬆ ← «إضافة إلى الشاشة الرئيسية» ← «إضافة».</p>
+    <p><strong>أندرويد (كروم):</strong> قائمة ⋮ ← «إضافة إلى الشاشة الرئيسية» أو «تثبيت التطبيق».</p>
+    <button id="installBtn" type="button" class="btn btn-ghost" hidden>تثبيت «نزّلها» على الهاتف</button>
+    <h2>المنصات المدعومة</h2>
+    <p>يوتيوب، تيك توك، فيسبوك، إنستغرام، إكس، ثريدز، وسناب شات — وبصدق:
+       بعض ريلز إنستغرام تحجبها المنصة نفسها عن التحميل، فإذا فشل ريلز معيّن جرّب غيره.
+       الفيديوهات الخاصة أو التي تحتاج تسجيل دخول لا تعمل.</p>
+  </section>
+
+  <footer>
+    <a href="privacy.html">الخصوصية وشروط الاستعمال</a>
+    <p>نزّلها 🌙 صُنعت بحب في دمشق</p>
+  </footer>
+</main>
+<script src="app.js" defer></script>
+</body>
+</html>

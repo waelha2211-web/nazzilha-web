@@ -1,0 +1,579 @@
+"""محلّلات إنستغرام وThreads وسناب شات — منقولة من محلّلات أندرويد في
+~/workspace/nazzilha-app (InstagramParser/ThreadsParser/SnapchatParser)
+بنفس التصنيف وقوائم مضيفات CDN المسموحة. دوال نصية صرفة قابلة للاختبار.
+"""
+from __future__ import annotations
+
+import html as html_lib
+import re
+from dataclasses import dataclass
+from urllib.parse import urlparse
+
+
+@dataclass
+class Candidate:
+    url: str
+    width: int = 0
+    height: int = 0
+
+    @property
+    def effective_size(self) -> int:
+        """الضلع الأقصر: مقياس «720p» الحقيقي للفيديو العمودي."""
+        if self.width > 0 and self.height > 0:
+            return min(self.width, self.height)
+        return max(self.width, self.height)
+
+
+def _host(url: str) -> str:
+    try:
+        return (urlparse(url).hostname or "").lower()
+    except ValueError:
+        return ""
+
+
+def _path_parts(url: str) -> list[str]:
+    try:
+        path = urlparse(url).path or ""
+    except ValueError:
+        return []
+    return [p for p in path.split("/") if p]
+
+
+def _safe(value: str, pattern: str = r"[^A-Za-z0-9_-]") -> str | None:
+    cleaned = re.sub(pattern, "", value or "")
+    return cleaned or None
+
+
+# --------------------------------------------------------------- Threads
+
+def is_threads_host(host: str | None) -> bool:
+    h = (host or "").lower()
+    return (
+        h == "threads.com" or h.endswith(".threads.com")
+        or h == "threads.net" or h.endswith(".threads.net")
+    )
+
+
+def is_threads_url(url: str) -> bool:
+    if urlparse(url).scheme != "https" or not is_threads_host(_host(url)):
+        return False
+    path = urlparse(url).path or ""
+    return (
+        path.startswith("/share/") or path.startswith("/t/")
+        or (path.startswith("/@") and "/post/" in path)
+    )
+
+
+def threads_post_id(url: str) -> str | None:
+    parts = _path_parts(url)
+    for i in range(len(parts) - 1):
+        if parts[i] in ("post", "t", "share"):
+            return _safe(parts[i + 1])
+    return None
+
+
+def threads_username(url: str) -> str | None:
+    for part in _path_parts(url):
+        if part.startswith("@") and len(part) > 1:
+            return _safe(part[1:], r"[^A-Za-z0-9_.-]")
+    return None
+
+
+def threads_looks_like_login_wall(html: str) -> bool:
+    h = (html or "").lower()
+    return (
+        "/accounts/login" in h or '"login"' in h
+        or "log in to threads" in h or "تسجيل الدخول" in h
+    )
+
+
+# --------------------------------------------------------------- Instagram
+
+def is_instagram_host(host: str | None) -> bool:
+    h = (host or "").lower()
+    return h == "instagram.com" or h.endswith(".instagram.com")
+
+
+def instagram_kind(url: str) -> str | None:
+    """'reel' أو 'p' أو 'tv' (reels تُطبَّع إلى reel)، أو None."""
+    if urlparse(url).scheme != "https" or not is_instagram_host(_host(url)):
+        return None
+    parts = _path_parts(url)
+    if len(parts) < 2:
+        return None
+    if parts[0] in ("reel", "reels"):
+        return "reel"
+    if parts[0] in ("p", "tv"):
+        return parts[0]
+    return None
+
+
+def instagram_code(url: str) -> str | None:
+    if instagram_kind(url) is None:
+        return None
+    parts = _path_parts(url)
+    return _safe(parts[1]) if len(parts) >= 2 else None
+
+
+def is_instagram_url(url: str) -> bool:
+    return instagram_kind(url) is not None and instagram_code(url) is not None
+
+
+def instagram_canonical_url(url: str) -> str | None:
+    kind, code = instagram_kind(url), instagram_code(url)
+    if not kind or not code:
+        return None
+    return f"https://www.instagram.com/{kind}/{code}/"
+
+
+def instagram_embed_url(url: str) -> str | None:
+    canonical = instagram_canonical_url(url)
+    return canonical + "embed/" if canonical else None
+
+
+def instagram_is_video_kind(kind: str | None) -> bool:
+    return kind in ("reel", "tv")
+
+
+def _instagram_has_images(html: str | None) -> bool:
+    if not html:
+        return False
+    return (
+        '"image_versions"' in html or "og:image" in html
+        or '"display_url"' in html
+    )
+
+
+def _instagram_looks_like_login_wall(html: str | None) -> bool:
+    if not html:
+        return False
+    h = html.lower()
+    return (
+        "/accounts/login" in h or "log in to instagram" in h
+        or "تسجيل الدخول" in h
+    )
+
+
+def instagram_classify_no_video(
+    kind: str | None, page_html: str | None, embed_html: str | None
+) -> str:
+    """تصنيف غياب الفيديو: PHOTO_POST / BLOCKED_VIDEO / LOGIN_WALL / UNKNOWN.
+
+    فقط /p/ قد يكون منشور صور؛ /reel/ و/tv/ فيديو بالتعريف وصفحة الريلز
+    تحمل دائماً og:image، فغياب الفيديو عنها يعني حجباً لا صورة.
+    """
+    if instagram_is_video_kind(kind):
+        return "BLOCKED_VIDEO"
+    if kind == "p" and (_instagram_has_images(page_html)
+                         or _instagram_has_images(embed_html)):
+        return "PHOTO_POST"
+    if (_instagram_looks_like_login_wall(page_html)
+            or _instagram_looks_like_login_wall(embed_html)):
+        return "LOGIN_WALL"
+    return "UNKNOWN"
+
+
+# --------------------------------------------------------------- Snapchat
+
+def is_snapchat_host(host: str | None) -> bool:
+    h = (host or "").lower()
+    return h == "snapchat.com" or h.endswith(".snapchat.com")
+
+
+def is_snapchat_url(url: str) -> bool:
+    return is_snapchat_host(_host(url))
+
+
+def snapchat_is_video_url(url: str) -> bool:
+    if not is_snapchat_host(_host(url)):
+        return False
+    parts = _path_parts(url)
+    if len(parts) >= 2 and parts[0] in ("t", "spotlight"):
+        return True
+    return len(parts) >= 3 and parts[0].startswith("@") and parts[1] == "spotlight"
+
+
+def snapchat_is_account_url(url: str) -> bool:
+    if not is_snapchat_host(_host(url)):
+        return False
+    parts = _path_parts(url)
+    if len(parts) >= 2 and parts[0] == "add":
+        return True
+    return len(parts) == 1 and parts[0].startswith("@")
+
+
+def snapchat_canonical_url(url: str) -> str | None:
+    if not is_snapchat_host(_host(url)):
+        return None
+    path = urlparse(url).path or "/"
+    return "https://www.snapchat.com" + path
+
+
+def snapchat_username(url: str) -> str | None:
+    parts = _path_parts(url) if is_snapchat_host(_host(url)) else []
+    for i, part in enumerate(parts):
+        if part.startswith("@") and len(part) > 1:
+            return _safe(part[1:], r"[^A-Za-z0-9_.-]")
+        if part == "add" and i + 1 < len(parts):
+            return _safe(parts[i + 1], r"[^A-Za-z0-9_.-]")
+    return None
+
+
+def snapchat_video_id(url: str) -> str | None:
+    parts = _path_parts(url) if is_snapchat_host(_host(url)) else []
+    for i in range(len(parts) - 1):
+        if parts[i] in ("spotlight", "t"):
+            found = _safe(parts[i + 1], r"[^A-Za-z0-9_.-]")
+            return found[:32] if found else None
+    return None
+
+
+# ------------------------------------------------- page parsing (shared)
+
+_WIDTH_RE = re.compile(r'"width"\s*:\s*(\d+)')
+_HEIGHT_RE = re.compile(r'"height"\s*:\s*(\d+)')
+
+
+def unescape_json(s: str) -> str:
+    out: list[str] = []
+    i = 0
+    while i < len(s):
+        c = s[i]
+        if c != "\\" or i + 1 >= len(s):
+            out.append(c)
+            i += 1
+            continue
+        nxt = s[i + 1]
+        i += 2
+        if nxt == "n":
+            out.append("\n")
+        elif nxt == "t":
+            out.append("\t")
+        elif nxt == "r":
+            out.append("\r")
+        elif nxt == "b":
+            out.append("\b")
+        elif nxt == "f":
+            out.append("\f")
+        elif nxt == "u" and i + 4 <= len(s):
+            try:
+                out.append(chr(int(s[i:i + 4], 16)))
+                i += 4
+            except ValueError:
+                out.append("u")
+        else:  # \/ \\ \" وغيرها: الحرف نفسه
+            out.append(nxt)
+    return "".join(out)
+
+
+def _string_field(obj: str, field: str) -> str | None:
+    """قيمة حقل نصي خاماً (ما زالت مهرّبة JSON)، بمسح يدوي لا regex مرتد."""
+    key = obj.find(f'"{field}"')
+    if key < 0:
+        return None
+    colon = obj.find(":", key + len(field) + 2)
+    if colon < 0:
+        return None
+    start = colon + 1
+    while start < len(obj) and obj[start].isspace():
+        start += 1
+    if start >= len(obj) or obj[start] != '"':
+        return None
+    out: list[str] = []
+    escaped = False
+    for ch in obj[start + 1:]:
+        if escaped:
+            out.append("\\" + ch)
+            escaped = False
+        elif ch == "\\":
+            escaped = True
+        elif ch == '"':
+            return "".join(out)
+        else:
+            out.append(ch)
+    return None
+
+
+def _matching_bracket(s: str, open_at: int, open_ch: str, close_ch: str) -> int:
+    depth = 0
+    in_string = False
+    escaped = False
+    for i in range(open_at, len(s)):
+        c = s[i]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif c == "\\":
+                escaped = True
+            elif c == '"':
+                in_string = False
+            continue
+        if c == '"':
+            in_string = True
+        elif c == open_ch:
+            depth += 1
+        elif c == close_ch:
+            depth -= 1
+            if depth == 0:
+                return i
+    return -1
+
+
+def is_allowed_cdn_mp4(url: str) -> bool:
+    """فقط https MP4 على cdninstagram/fbcdn، دون static/rsrc placeholder."""
+    parsed = urlparse(url)
+    if parsed.scheme != "https":
+        return False
+    host = (parsed.hostname or "").lower()
+    cdn = (
+        host == "cdninstagram.com" or host.endswith(".cdninstagram.com")
+        or host == "fbcdn.net" or host.endswith(".fbcdn.net")
+    )
+    if not cdn or host == "static.cdninstagram.com":
+        return False
+    path = (parsed.path or "").lower()
+    if "rsrc.php" in path:
+        return False
+    return path.endswith(".mp4")
+
+
+def parse_video_versions(html: str | None) -> list[Candidate]:
+    """مرشحو MP4 من أول مصفوفة video_versions تعطي روابط صالحة (أول فيديو)."""
+    if not html:
+        return []
+    search_from = 0
+    while True:
+        key = html.find('"video_versions"', search_from)
+        if key < 0:
+            return []
+        open_at = html.find("[", key)
+        if open_at < 0:
+            return []
+        close = _matching_bracket(html, open_at, "[", "]")
+        if close < 0:
+            return []
+        found = _parse_candidate_array(html[open_at:close + 1])
+        if found:
+            return found
+        search_from = close + 1
+
+
+def _parse_candidate_array(array_json: str) -> list[Candidate]:
+    by_url: dict[str, Candidate] = {}
+    i = 0
+    while i < len(array_json):
+        open_at = array_json.find("{", i)
+        if open_at < 0:
+            break
+        close = _matching_bracket(array_json, open_at, "{", "}")
+        if close < 0:
+            break
+        obj = array_json[open_at:close + 1]
+        i = close + 1
+        raw = _string_field(obj, "url")
+        if raw is None:
+            continue
+        url = unescape_json(raw)
+        if not is_allowed_cdn_mp4(url):
+            continue
+        width_m = _WIDTH_RE.search(obj)
+        height_m = _HEIGHT_RE.search(obj)
+        if url not in by_url:
+            by_url[url] = Candidate(
+                url,
+                int(width_m.group(1)) if width_m else 0,
+                int(height_m.group(1)) if height_m else 0,
+            )
+    return list(by_url.values())
+
+
+def _escaped_url_after_key(html: str, key: str, max_gap: int = 64) -> str | None:
+    at = html.find(key)
+    if at < 0:
+        return None
+    start = html.find("https", at)
+    if start < 0 or start - at > max_gap:
+        return None
+    out: list[str] = []
+    i = start
+    while i < len(html):
+        c = html[i]
+        if c == '"' or c.isspace() or c == "<":
+            break
+        if c == "\\" and i + 1 < len(html) and html[i + 1] == '"':
+            break
+        out.append(c)
+        i += 1
+    return "".join(out) or None
+
+
+def _meta_content(html: str, prop: str) -> str | None:
+    at = html.find(f'property="{prop}"')
+    if at < 0:
+        at = html.find(f"property='{prop}'")
+    if at < 0:
+        return None
+    tag_start = html.rfind("<", 0, at)
+    tag_end = html.find(">", at)
+    if tag_start < 0 or tag_end < 0:
+        return None
+    tag = html[tag_start:tag_end + 1]
+    content = tag.find('content="')
+    if content < 0:
+        return None
+    start = content + len('content="')
+    end = tag.find('"', start)
+    return tag[start:end] if end >= 0 else None
+
+
+def parse_instagram_embed_video(html: str | None) -> Candidate | None:
+    """MP4 وحيد من صفحة embed: حقل video_url أو og:video."""
+    if not html:
+        return None
+    raw = _string_field(html, "video_url")
+    if raw is not None:
+        url = unescape_json(raw)
+        if is_allowed_cdn_mp4(url):
+            return Candidate(url)
+    escaped = _escaped_url_after_key(html, "video_url")
+    if escaped is not None:
+        url = escaped
+        for _ in range(3):
+            if "\\/" not in url:
+                break
+            url = unescape_json(url)
+        url = url.rstrip("\\")
+        if is_allowed_cdn_mp4(url):
+            return Candidate(url)
+    og = _meta_content(html, "og:video") or _meta_content(html, "og:video:url")
+    if og:
+        url = unescape_json(og.replace("&amp;", "&"))
+        if is_allowed_cdn_mp4(url):
+            return Candidate(url)
+    return None
+
+
+def is_allowed_snap_media(url: str) -> bool:
+    parsed = urlparse(url)
+    if parsed.scheme != "https":
+        return False
+    host = (parsed.hostname or "").lower()
+    return host == "sc-cdn.net" or host.endswith(".sc-cdn.net")
+
+
+def parse_snapchat_content_url(html: str | None) -> Candidate | None:
+    """أول contentUrl صالح من JSON-LD على *.sc-cdn.net فقط.
+
+    مسارات سناب CDN بلا امتداد .mp4 ففحص المضيف هو البوابة، والأبعاد من
+    حقلي width/height السابقين في JSON-LD إن وُجدا.
+    """
+    if not html:
+        return None
+    search_from = 0
+    while True:
+        key = html.find("contentUrl", search_from)
+        if key < 0:
+            return None
+        search_from = key + len("contentUrl")
+        raw = _escaped_url_after_key_from(html, key + len("contentUrl"), 16)
+        if raw is None:
+            continue
+        url = raw
+        for _ in range(3):
+            if "\\" not in url:
+                break
+            url = unescape_json(url)
+        url = url.rstrip("\\")
+        if not is_allowed_snap_media(url):
+            continue
+        width = _last_int_before(_WIDTH_RE, html, key)
+        height = _last_int_before(_HEIGHT_RE, html, key)
+        return Candidate(url, width, height)
+
+
+def _escaped_url_after_key_from(html: str, from_at: int, max_gap: int) -> str | None:
+    start = html.find("https", from_at)
+    if start < 0 or start - from_at > max_gap:
+        return None
+    out: list[str] = []
+    i = start
+    while i < len(html):
+        c = html[i]
+        if c == '"' or c.isspace() or c == "<":
+            break
+        if c == "\\" and i + 1 < len(html) and html[i + 1] == '"':
+            break
+        out.append(c)
+        i += 1
+    return "".join(out) or None
+
+
+def _last_int_before(pattern: re.Pattern, html: str, before: int) -> int:
+    window = html[max(0, before - 4096):before]
+    value = 0
+    for m in pattern.finditer(window):
+        try:
+            value = int(m.group(1))
+        except ValueError:
+            value = 0
+    return value
+
+
+def select_candidate(
+    candidates: list[Candidate], target_tier: int, smallest: bool
+) -> Candidate | None:
+    """أكبر مرشح لـbest، أو الأنسب لدرجة (1080/720/360)، أو الأصغر لـMP3."""
+    if not candidates:
+        return None
+    best: Candidate | None = None
+    for cand in candidates:
+        size = cand.effective_size
+        if size <= 0:
+            continue
+        if smallest:
+            if best is None or size < best.effective_size:
+                best = cand
+        elif target_tier <= 0:
+            if best is None or size > best.effective_size:
+                best = cand
+        elif size <= target_tier:
+            if (best is None or best.effective_size > target_tier
+                    or size > best.effective_size):
+                best = cand
+        elif best is None:
+            best = cand
+        elif best.effective_size > target_tier and size < best.effective_size:
+            best = cand
+    return best if best is not None else candidates[0]
+
+
+# --------------------------------------------------------------- og tags
+
+def parse_og_tag(html: str | None, prop: str) -> str | None:
+    if not html:
+        return None
+    pattern = re.compile(
+        r"<meta[^>]+(?:property|name)=[\"']" + re.escape(prop)
+        + r"[\"'][^>]+content=[\"']([^\"']+)[\"']",
+        re.IGNORECASE,
+    )
+    m = pattern.search(html)
+    if not m:
+        pattern = re.compile(
+            r"<meta[^>]+content=[\"']([^\"']+)[\"'][^>]+(?:property|name)=[\"']"
+            + re.escape(prop) + r"[\"']",
+            re.IGNORECASE,
+        )
+        m = pattern.search(html)
+    if not m:
+        return None
+    return html_lib.unescape(m.group(1)).strip() or None
+
+
+def parse_html_title(html: str | None) -> str | None:
+    if not html:
+        return None
+    m = re.search(r"<title[^>]*>([^<]+)</title>", html, re.IGNORECASE)
+    if not m:
+        return None
+    return html_lib.unescape(m.group(1)).strip() or None

@@ -1,0 +1,16 @@
+# Blueprint اختياري لخدمة «نزّلها» ويب على Render (الخطة المجانية).
+# يمكن أيضاً إنشاء الخدمة يدوياً من لوحة Render بنفس الأوامر (انظر README).
+services:
+  - type: web
+    name: nazzilha-web
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt && python -m app.icons
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /healthz
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.3"
+      # خلف بروكسي Render: قراءة X-Forwarded-For لحد المعدل لكل زائر
+      - key: TRUST_PROXY
+        value: "1"

@@ -1,0 +1,349 @@
+"""المسارات الأصلية لإنستغرام وThreads وسناب شات (كما في تطبيق أندرويد):
+صفحة المنشور بـUser-Agent زاحف، إعادة توجيه يدوية مقيّدة بمضيف المنصة،
+وملفات CDN من قوائم سماح فقط. لا روابط CDN في الردود أو السجلات.
+"""
+from __future__ import annotations
+
+import gzip
+import logging
+import ssl
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable
+from urllib.parse import urljoin, urlparse
+
+from . import parsers
+from .config import SETTINGS
+from .engine import BROWSER_UA, FACEBOOK_UA, GOOGLEBOT_UA, QUALITY_TIERS
+from .security import (CanceledError, DefinitiveError, UserError,
+                       assert_cdn_url_public)
+
+log = logging.getLogger("nazzilha.native")
+
+ProgressFn = Callable[[float, str], None]
+CancelFn = Callable[[], bool]
+
+_PAGE_CAP = 3 * 1024 * 1024
+_REDIRECT_CODES = (301, 302, 303, 307, 308)
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D102
+        return None
+
+
+_OPENER = urllib.request.build_opener(
+    _NoRedirect, urllib.request.HTTPSHandler(context=ssl.create_default_context())
+)
+
+
+@dataclass
+class Page:
+    html: str
+    final_url: str
+
+
+@dataclass
+class Resolved:
+    candidate: parsers.Candidate
+    referer: str
+    stem: str
+    platform: str
+
+
+class InstagramBlocked(Exception):
+    """إنستغرام لم يكشف فيديو الريلز للزاحف — تُجرَّب طريقة yt-dlp بعدها."""
+
+
+def fetch_page(
+    start_url: str,
+    host_check: Callable[[str | None], bool],
+    platform_ar: str,
+    user_agent: str = GOOGLEBOT_UA,
+    is_canceled: CancelFn = lambda: False,
+) -> Page:
+    """جلب صفحة منشور: https ومضيف المنصة فقط في كل إعادة توجيه، سقف 3MB."""
+    current = start_url
+    for _ in range(6):
+        if is_canceled():
+            raise CanceledError()
+        parsed = urlparse(current)
+        if parsed.scheme != "https" or not host_check(parsed.hostname):
+            raise UserError(
+                f"رابط {platform_ar} حوّل إلى مكان غير متوقع، "
+                "فأوقفت التحميل حفاظاً على الأمان."
+            )
+        assert_cdn_url_public(current)  # مضيف عام بعد حل DNS أيضاً
+        request = urllib.request.Request(current, headers={
+            "User-Agent": user_agent,
+            "Accept": "text/html,application/xhtml+xml",
+            "Accept-Language": "ar,en;q=0.8",
+            "Accept-Encoding": "gzip",
+        })
+        try:
+            response = _OPENER.open(request, timeout=20)
+        except urllib.error.HTTPError as exc:
+            response = exc  # للتعامل الموحّد مع أكواد الحالة والترويسات
+        except (urllib.error.URLError, TimeoutError, OSError):
+            raise UserError(
+                f"تعذر الاتصال بـ{platform_ar}، حاول مرة أخرى بعد قليل."
+            ) from None
+        with response:
+            code = response.getcode() or 0
+            if code in _REDIRECT_CODES:
+                location = response.headers.get("Location")
+                if not location:
+                    raise UserError(f"رابط {platform_ar} حوّل دون وجهة واضحة.")
+                current = urljoin(current, location)
+                continue
+            if code == 404:
+                raise DefinitiveError(
+                    f"منشور {platform_ar} غير موجود أو خاص، فلا يمكن تحميله."
+                )
+            if code in (401, 403):
+                raise UserError(
+                    f"{platform_ar} رفض الوصول أو طلب تسجيل الدخول لهذا "
+                    "المنشور، فلا يمكن تحميله مباشرة."
+                )
+            if code < 200 or code >= 300:
+                raise UserError(
+                    f"{platform_ar} رد بخطأ (HTTP {code}). حاول مرة أخرى بعد قليل."
+                )
+            raw = response.read(_PAGE_CAP + 1)[:_PAGE_CAP]
+            if (response.headers.get("Content-Encoding") or "").lower() == "gzip":
+                try:
+                    raw = gzip.decompress(raw)
+                except OSError:
+                    pass
+            return Page(raw.decode("utf-8", errors="replace"), current)
+    raise UserError(f"رابط {platform_ar} حوّل مرات كثيرة دون الوصول إلى المنشور.")
+
+
+# ------------------------------------------------------------------ resolve
+
+def resolve_threads(url: str, quality: str, is_canceled: CancelFn) -> Resolved:
+    page = fetch_page(url, parsers.is_threads_host, "ثريدز",
+                      is_canceled=is_canceled)
+    candidates = parsers.parse_video_versions(page.html)
+    if not candidates:
+        if parsers.threads_looks_like_login_wall(page.html):
+            raise DefinitiveError(
+                "ثريدز طلب تسجيل الدخول لهذا المنشور، فهو خاص أو مقيد "
+                "ولا يمكن تحميله مباشرة."
+            )
+        raise DefinitiveError(
+            "ما لقيت فيديو في منشور ثريدز هذا. قد يكون نصياً أو صورة أو "
+            "خاصاً؛ جرّب رابط منشور فيديو عام."
+        )
+    chosen = parsers.select_candidate(
+        candidates, QUALITY_TIERS.get(quality, 0), quality == "mp3"
+    )
+    assert chosen is not None
+    post_id = parsers.threads_post_id(page.final_url) or parsers.threads_post_id(url)
+    username = parsers.threads_username(page.final_url)
+    stem = "Threads-" + (f"{username}-" if username else "") + (post_id or "video")
+    return Resolved(chosen, page.final_url, stem, "ثريدز")
+
+
+def resolve_instagram(url: str, quality: str, is_canceled: CancelFn) -> Resolved:
+    canonical = parsers.instagram_canonical_url(url)
+    code = parsers.instagram_code(url)
+    if not canonical or not code:
+        raise UserError("رابط إنستغرام هذا غير مدعوم؛ الصق رابط ريلز أو منشور فيديو عام.")
+    stem = f"Instagram-{code}"
+    page = fetch_page(canonical, parsers.is_instagram_host, "إنستغرام",
+                      is_canceled=is_canceled)
+    candidates = parsers.parse_video_versions(page.html)
+    if candidates:
+        chosen = parsers.select_candidate(
+            candidates, QUALITY_TIERS.get(quality, 0), quality == "mp3"
+        )
+        assert chosen is not None
+        return Resolved(chosen, page.final_url, stem, "إنستغرام")
+
+    embed_html = None
+    embed_url = parsers.instagram_embed_url(url)
+    if embed_url:
+        try:
+            embed = fetch_page(embed_url, parsers.is_instagram_host, "إنستغرام",
+                               is_canceled=is_canceled)
+            embed_html = embed.html
+            from_embed = parsers.parse_instagram_embed_video(embed_html)
+            if from_embed is not None:
+                return Resolved(from_embed, canonical, stem, "إنستغرام")
+        except CanceledError:
+            raise
+        except UserError:
+            pass  # فشل embed وحده ليس حاسماً؛ التصنيف أدناه يقرر
+
+    classification = parsers.instagram_classify_no_video(
+        parsers.instagram_kind(url), page.html, embed_html
+    )
+    if classification == "PHOTO_POST":
+        raise DefinitiveError("هذا المنشور صورة/صور ولا يحتوي فيديو، فلا شيء لتحميله.")
+    raise InstagramBlocked(classification)
+
+
+def resolve_snapchat(url: str, is_canceled: CancelFn) -> Resolved:
+    canonical = parsers.snapchat_canonical_url(url)
+    if not canonical:
+        raise UserError("رابط سناب شات هذا غير مدعوم؛ الصق رابط فيديو Spotlight عام.")
+    last_error: UserError | None = None
+    saw_page_without_video = False
+    for user_agent in (GOOGLEBOT_UA, FACEBOOK_UA):
+        if is_canceled():
+            raise CanceledError()
+        try:
+            page = fetch_page(canonical, parsers.is_snapchat_host, "سناب شات",
+                              user_agent=user_agent, is_canceled=is_canceled)
+        except UserError as exc:
+            last_error = exc  # 403 لزاحف قد ينجح مع الآخر
+            continue
+        candidate = parsers.parse_snapchat_content_url(page.html)
+        if candidate is not None:
+            username = parsers.snapchat_username(page.final_url)
+            video_id = (parsers.snapchat_video_id(page.final_url)
+                        or parsers.snapchat_video_id(url))
+            stem = ("Snapchat-" + (f"{username}-" if username else "")
+                    + (video_id or "video"))
+            return Resolved(candidate, page.final_url, stem, "سناب شات")
+        saw_page_without_video = True
+    if saw_page_without_video:
+        raise DefinitiveError(
+            "ما لقيت فيديو Spotlight عام في هذا الرابط. قد يكون ستوري "
+            "منتهياً أو حساباً خاصاً أو محتوى بلا فيديو عام، فلا يمكن تحميله."
+        )
+    if last_error is not None:
+        raise last_error
+    raise UserError("تعذر جلب فيديو سناب شات، حاول مرة أخرى بعد قليل.")
+
+
+# ------------------------------------------------------------------ preview
+
+def native_preview(url: str) -> dict:
+    """معاينة og:title/og:image من صفحة الزاحف؛ المدة والحجم غير معروفين (None)."""
+    if parsers.is_threads_url(url):
+        page_url, host_check, platform = url, parsers.is_threads_host, "ثريدز"
+    elif parsers.is_instagram_url(url):
+        page_url = parsers.instagram_canonical_url(url) or url
+        host_check, platform = parsers.is_instagram_host, "إنستغرام"
+    elif parsers.is_snapchat_url(url):
+        page_url = parsers.snapchat_canonical_url(url) or url
+        host_check, platform = parsers.is_snapchat_host, "سناب شات"
+    else:
+        raise UserError("هذا الرابط غير مدعوم للمعاينة.")
+    agents = (GOOGLEBOT_UA, FACEBOOK_UA) if platform == "سناب شات" else (GOOGLEBOT_UA,)
+    page = None
+    last_error: UserError | None = None
+    for agent in agents:
+        try:
+            page = fetch_page(page_url, host_check, platform, user_agent=agent)
+            break
+        except UserError as exc:
+            last_error = exc
+    if page is None:
+        raise last_error or UserError(f"تعذرت معاينة هذا الرابط على {platform}.")
+    thumbnail = parsers.parse_og_tag(page.html, "og:image")
+    if thumbnail and not thumbnail.startswith("https://"):
+        thumbnail = None
+    title = parsers.parse_og_tag(page.html, "og:title") or parsers.parse_html_title(page.html)
+    return {
+        "platform": platform,
+        "title": title,
+        "thumbnail": thumbnail,
+        "duration": None,
+        "approx_size": None,
+    }
+
+
+# ------------------------------------------------------------- direct file
+
+def download_direct(
+    candidate: parsers.Candidate,
+    referer: str,
+    dest: Path,
+    platform_ar: str,
+    on_progress: ProgressFn,
+    is_canceled: CancelFn,
+    deadline: float,
+) -> Path:
+    """تنزيل MP4 مباشر من CDN مسموح، بتقدم وإلغاء وسقف حجم ومهلة.
+
+    إعادة التوجيه تُتبع يدوياً وتبقى داخل عائلة CDN نفسها (فحص المضيف
+    والامتداد لكل وجهة)، فلا تسريب إلى مضيفات أخرى.
+    """
+    assert_cdn_url_public(candidate.url)
+    current = candidate.url
+    for _ in range(6):
+        if is_canceled():
+            raise CanceledError()
+        request = urllib.request.Request(current, headers={
+            "User-Agent": BROWSER_UA,
+            "Referer": referer,
+        })
+        try:
+            response = _OPENER.open(request, timeout=30)
+        except urllib.error.HTTPError as exc:
+            response = exc
+        except (urllib.error.URLError, TimeoutError, OSError):
+            raise UserError(
+                f"تعذر تحميل الفيديو من خادم {platform_ar}، حاول مرة أخرى بعد قليل."
+            ) from None
+        with response:
+            code = response.getcode() or 0
+            if code in _REDIRECT_CODES:
+                location = response.headers.get("Location")
+                if not location:
+                    break
+                nxt = urljoin(current, location)
+                allowed = (
+                    parsers.is_allowed_cdn_mp4(nxt)
+                    or parsers.is_allowed_snap_media(nxt)
+                )
+                if not allowed:
+                    raise UserError(
+                        "حوّل خادم المنصة التحميل إلى مكان غير متوقع، "
+                        "فأوقفته حفاظاً على الأمان."
+                    )
+                assert_cdn_url_public(nxt)
+                current = nxt
+                continue
+            if code < 200 or code >= 300:
+                raise UserError(
+                    f"تعذر تحميل الفيديو من خادم {platform_ar} (HTTP {code})، "
+                    "حاول مرة أخرى بعد قليل."
+                )
+            length = response.headers.get("Content-Length")
+            total = int(length) if length and length.isdigit() else 0
+            if total > SETTINGS.max_file_bytes:
+                raise UserError(
+                    f"حجم الفيديو أكبر من الحد المسموح "
+                    f"({SETTINGS.max_file_bytes // (1024*1024)}MB)، جرّب جودة أدنى."
+                )
+            done = 0
+            with dest.open("wb") as out:
+                while True:
+                    if is_canceled():
+                        raise CanceledError()
+                    if time.monotonic() > deadline:
+                        raise UserError("تجاوزت المهمة مهلتها القصوى فأُوقفت.")
+                    chunk = response.read(64 * 1024)
+                    if not chunk:
+                        break
+                    done += len(chunk)
+                    if done > SETTINGS.max_file_bytes:
+                        raise UserError(
+                            f"حجم الفيديو أكبر من الحد المسموح "
+                            f"({SETTINGS.max_file_bytes // (1024*1024)}MB)، "
+                            "جرّب جودة أدنى."
+                        )
+                    out.write(chunk)
+                    if total:
+                        on_progress(min(99.0, done * 100.0 / total), "جارٍ التحميل…")
+            if done == 0:
+                raise UserError(f"وصل ملف فارغ من خادم {platform_ar}، حاول مرة أخرى.")
+            return dest
+    raise UserError(f"حوّل خادم {platform_ar} التحميل مرات كثيرة دون الوصول إلى الملف.")

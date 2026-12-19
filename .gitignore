@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+tmp/
+*.part
+*.ytdl
+# أيقونات مولّدة من assets/icon-512.png.b64 عند البناء/الإقلاع
+static/icons/*.png
+static/icons/*.ico
+assets/icon-source.png
