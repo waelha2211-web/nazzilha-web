@@ -162,7 +162,11 @@ textarea#url { resize: vertical; min-height: 52px; font-family: inherit; }
 .btn-wide { display: block; width: 100%; margin-top: 10px; }
 .btn-small { padding: 8px 14px; font-size: 0.95rem; margin-top: 0; }
 .section-title { color: var(--gold-2); font-size: 1.15rem; margin: 0 0 10px; }
-.section-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+.section-head {
+  display: flex; justify-content: space-between; align-items: center;
+  gap: 10px; margin-bottom: 14px;
+}
+.section-head .section-title { margin-bottom: 0; }
 .queue-item, .history-item {
   display: flex; gap: 12px; align-items: center;
   padding: 10px; margin-bottom: 10px;
