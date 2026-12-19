@@ -1755,16 +1755,21 @@ def _image_versions2_candidate(html: str, start: int = 0) -> Candidate | None:
     return _largest_image_candidate(html[open_at:close + 1])
 
 
-def parse_instagram_images(html: str | None) -> dict:
-    """صور منشور إنستغرام: كاروسيل كاملاً مرتباً أو صورة مفردة.
+def parse_instagram_media(
+    html: str | None, target_tier: int = 0, audio_only: bool = False,
+) -> dict:
+    """عناصر منشور /p/ المعروضة كلها بالترتيب: صور وفيديو مختلطاً.
 
-    يعيد {"images": [...], "video_children": عدد أطفال الفيديو}.
-    الكاروسيل يُقرأ من carousel_media فقط (غلاف المنشور المكرر خارجها
-    لا يُحسب)، وكل طفل بأكبر مرشحيه، والمكرر بالمسار يُحذف. المنشور
-    المختلط يظهر بعدد أطفال فيديو >0 مع الصور — الصدق على المستدعي.
-    بلا كاروسيل: أول image_versions2، وإلا og:image احتياطاً أصغر.
+    يعيد {"items": [{"kind": "image"|"video", "candidate": Candidate}],
+    "missing": أطفال بلا وسائط معروضة, "carousel": bool}.
+    أطفال الكاروسيل يُقرأون من carousel_media فقط مقسّمين بعلامة
+    __typename كما في التطبيق (غلاف المنشور المكرر خارج المصفوفة لا
+    يُحسب): طفل الفيديو من video_versions بدرجة الجودة المطلوبة، وطفل
+    الصورة بأكبر مرشحي image_versions2. طفل بلا رابط معروض يُعدّ
+    missing ولا تُستبدل صورته المصغرة بفيديوه المحجوب. بلا كاروسيل:
+    صورة مفردة من أول image_versions2، وإلا og:image احتياطاً أصغر.
     """
-    out: dict = {"images": [], "video_children": 0}
+    out: dict = {"items": [], "missing": 0, "carousel": False}
     if not html:
         return out
     key = html.find('"carousel_media"')
@@ -1774,39 +1779,65 @@ def parse_instagram_images(html: str | None) -> dict:
             close = _matching_bracket(html, open_at, "[", "]")
             if close >= 0:
                 array = html[open_at:close + 1]
-                images: list[Candidate] = []
+                items: list[dict] = []
                 seen_paths: set[str] = set()
-                video_children = 0
-                i = 0
-                while i < len(array):
-                    child_open = array.find("{", i)
-                    if child_open < 0:
+                missing = 0
+                marker = '"__typename":"XIGPolaris'
+                search_from = 0
+                while True:
+                    at = array.find(marker, search_from)
+                    if at < 0:
                         break
-                    child_close = _matching_bracket(array, child_open, "{", "}")
-                    if child_close < 0:
-                        break
-                    child = array[child_open:child_close + 1]
-                    i = child_close + 1
-                    if '"video_versions"' in child:
-                        video_children += 1
-                        continue
-                    cand = _image_versions2_candidate(child)
+                    nxt = array.find(marker, at + len(marker))
+                    child = array[at:nxt if nxt >= 0 else len(array)]
+                    search_from = at + len(marker)
+                    video_child = child.startswith(
+                        '"__typename":"XIGPolarisVideoMedia"')
+                    cand: Candidate | None = None
+                    kind = "image"
+                    if video_child:
+                        kind = "video"
+                        cand = select_candidate(
+                            parse_video_versions(child),
+                            target_tier, audio_only)
+                    else:
+                        cand = _image_versions2_candidate(child)
+                        if cand is None and '"video_versions"' in child:
+                            kind = "video"
+                            cand = select_candidate(
+                                parse_video_versions(child),
+                                target_tier, audio_only)
                     if cand is None:
+                        missing += 1
                         continue
                     path = urlparse(cand.url).path or cand.url
                     if path in seen_paths:
                         continue
                     seen_paths.add(path)
-                    images.append(cand)
-                if images or video_children:
-                    out.update(images=images, video_children=video_children)
+                    items.append({"kind": kind, "candidate": cand})
+                if items or missing:
+                    out.update(items=items, missing=missing, carousel=True)
                     return out
     single = _image_versions2_candidate(html)
     if single is not None:
-        out["images"] = [single]
+        out["items"] = [{"kind": "image", "candidate": single}]
         return out
     og = parse_og_tag(html, "og:image")
     if og and is_allowed_cdn_image(unescape_json(og)):
         url = unescape_json(og)
-        out["images"] = [Candidate(url, ext=_image_ext(url))]
+        out["items"] = [{
+            "kind": "image",
+            "candidate": Candidate(url, ext=_image_ext(url)),
+        }]
     return out
+
+
+def parse_instagram_images(html: str | None) -> dict:
+    """صور المنشور فقط وعدد أطفال الفيديو (توافق للمسارات القديمة)."""
+    media = parse_instagram_media(html)
+    return {
+        "images": [i["candidate"] for i in media["items"]
+                   if i["kind"] == "image"],
+        "video_children": sum(
+            1 for i in media["items"] if i["kind"] == "video"),
+    }

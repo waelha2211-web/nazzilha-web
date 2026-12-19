@@ -296,18 +296,22 @@ def _image_download(
 ) -> tuple[Path, str, str]:
     """صورة مفردة بأعلى دقة، أو ألبوم كامل ZIP واحد بأسماء مرقمة.
 
-    كل صور الكاروسيل/المعرض بالترتيب (قرار وائل: كل الصور). فشل صورة
-    من ألبوم لا يُسقط الباقي: يُسلَّم ما نجح مع ملاحظة صريحة بالعدد.
-    الإلغاء بين الصور فعلي. الجودة/MP3 لا معنى لهما للصور فيُتجاهلان.
+    كل عناصر الكاروسيل/المعرض بالترتيب (قرار وائل: كل الصور)، ولو
+    مختلطة صوراً وفيديو كما في التطبيق: الصورة بأعلى دقة، والفيديو
+    بالجودة المختارة (MP3 يستخرج صوت الفيديو وتبقى الصور كما هي).
+    فشل عنصر لا يُسقط الباقي: يُسلَّم ما نجح مع ملاحظة صريحة بالعدد.
+    الإلغاء بين العناصر فعلي، ومجموع الحجم بسقف الملف الواحد نفسه.
     """
     assert job.dir_path is not None
-    images = resolved.images
-    if not images:
-        raise UserError("ما لقيت صوراً قابلة للتحميل في هذا المنشور.")
-    job.kind = "gallery" if len(images) > 1 else "image"
-    job.count = len(images)
-    if len(images) == 1:
-        cand = images[0]
+    items = resolved.items or [
+        {"kind": "image", "candidate": cand} for cand in resolved.images
+    ]
+    if not items:
+        raise UserError("ما لقيت عناصر قابلة للتحميل في هذا المنشور.")
+    job.kind = "gallery" if len(items) > 1 else "image"
+    job.count = len(items)
+    if len(items) == 1 and items[0]["kind"] == "image":
+        cand = items[0]["candidate"]
         dims = f" ({cand.width}×{cand.height})" if cand.width and cand.height else ""
         _set_progress(job, 2, f"لقيت الصورة{dims} بأعلى دقة. جارٍ التحميل…")
         raw = job.dir_path / "image-raw"
@@ -320,50 +324,94 @@ def _image_download(
         output, ext = _convert_image(raw, job.dir_path / "image.jpg")
         return output, clean_filename(resolved.stem, ext, "nazzilha-image"), resolved.note
 
-    _set_progress(job, 2, f"لقيت ألبوماً من {len(images)} صور. جارٍ تحميلها كلها…")
+    image_total = sum(1 for i in items if i["kind"] == "image")
+    video_total = len(items) - image_total
+    noun = "صور" if not video_total else "عناصر"
+    _set_progress(
+        job, 2,
+        f"لقيت ألبوماً من {len(items)} {noun}. جارٍ تحميلها كلها…")
     converted: list[tuple[int, Path, str]] = []
     failed = 0
-    for index, cand in enumerate(images, start=1):
+    total_bytes = 0
+    for index, item in enumerate(items, start=1):
         if job.cancel_event.is_set():
             raise CanceledError()
-        base = (index - 1) * 100.0 / len(images)
-        span = 100.0 / len(images)
-        _set_progress(job, base, f"جارٍ تحميل الصورة {index} من {len(images)}…")
-        raw = job.dir_path / f"image-{index}-raw"
+        cand = item["candidate"]
+        base = (index - 1) * 100.0 / len(items)
+        span = 100.0 / len(items)
+        label = "الصورة" if item["kind"] == "image" else "الفيديو"
+        _set_progress(
+            job, base, f"جارٍ تحميل {label} {index} من {len(items)}…")
+        raw = job.dir_path / f"item-{index}-raw"
         try:
-            native.download_image(
-                cand, resolved.referer, raw, resolved.platform,
-                lambda p, m, b=base, sp=span: _set_progress(
-                    job, b + sp * p / 100.0, m),
-                job.cancel_event.is_set, deadline,
-            )
-            output, ext = _convert_image(
-                raw, job.dir_path / f"image-{index}.jpg")
+            if item["kind"] == "image":
+                native.download_image(
+                    cand, resolved.referer, raw, resolved.platform,
+                    lambda p, m, b=base, sp=span: _set_progress(
+                        job, b + sp * p / 100.0, m),
+                    job.cancel_event.is_set, deadline,
+                )
+                output, ext = _convert_image(
+                    raw, job.dir_path / f"item-{index}.jpg")
+            else:
+                native.download_direct(
+                    cand, resolved.referer, raw, resolved.platform,
+                    lambda p, m, b=base, sp=span: _set_progress(
+                        job, b + sp * p / 100.0, m),
+                    job.cancel_event.is_set, deadline,
+                )
+                _, _, duration = engine.probe_media(raw)
+                if duration and duration > SETTINGS.max_duration_seconds:
+                    raise UserError(
+                        "مدة فيديو في الألبوم أطول من الحد المسموح "
+                        f"({SETTINGS.max_duration_seconds // 60} دقيقة).")
+                if job.quality == "mp3":
+                    output = engine.extract_mp3(
+                        raw, job.dir_path / f"item-{index}.mp3",
+                        job.cancel_event.is_set, deadline)
+                    ext = "mp3"
+                    raw.unlink(missing_ok=True)
+                else:
+                    output, ext = raw, "mp4"
         except CanceledError:
             raise
         except UserError:
             failed += 1
             raw.unlink(missing_ok=True)
             continue
+        total_bytes += output.stat().st_size
+        if total_bytes > SETTINGS.max_file_bytes:
+            raise UserError(
+                "حجم الألبوم أكبر من الحد المسموح "
+                f"({SETTINGS.max_file_bytes // (1024 * 1024)}MB)، "
+                "جرّب جودة أدنى.")
         converted.append((index, output, ext))
     if not converted:
         raise UserError(
-            f"تعذر تحميل صور الألبوم من {resolved.platform}، حاول مرة أخرى بعد قليل.")
+            f"تعذر تحميل عناصر الألبوم من {resolved.platform}، "
+            "حاول مرة أخرى بعد قليل.")
     if job.cancel_event.is_set():
         raise CanceledError()
     _set_progress(job, 99, "جارٍ ضغط الألبوم في ملف ZIP واحد…")
     archive = job.dir_path / "album.zip"
     with zipfile.ZipFile(archive, "w", zipfile.ZIP_STORED) as zf:
-        for seq, (_index, path, ext) in enumerate(converted, start=1):
-            zf.write(path, arcname=f"{resolved.stem}-{seq}.{ext}")
+        for index, path, ext in converted:
+            zf.write(path, arcname=f"{resolved.stem}-{index}.{ext}")
     job.count = len(converted)
     note = resolved.note
+    if job.quality == "mp3" and video_total and image_total:
+        note = (f"{note} اخترت MP3: فيديوهات المنشور صارت MP3 "
+                "والصور بقيت بأعلى دقة كما هي.").strip()
+    elif job.quality == "mp3" and not video_total:
+        note = (f"{note} اخترت MP3 لكن المنشور صور، فحُفظت الصور "
+                "بأعلى دقة كما هي.").strip()
     if failed:
-        partial = (f"نزّلنا {len(converted)} من {len(images)} صور؛ "
+        partial = (f"نزّلنا {len(converted)} من {len(items)} {noun}؛ "
                    f"{failed} تعذر تحميلها هذه المرة.")
         note = f"{note} {partial}".strip()
     elif not note:
-        note = f"تم تحميل الألبوم كاملاً: {len(converted)} صور في ملف ZIP واحد."
+        note = (f"تم تحميل الألبوم كاملاً: {len(converted)} {noun} "
+                "في ملف ZIP واحد.")
     return archive, clean_filename(resolved.stem, "zip", "nazzilha-album"), note
 
 

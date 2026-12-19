@@ -70,12 +70,16 @@ class Resolved:
     # نوع المحتوى: video (افتراضي) أو image أو gallery (ألبوم صور -> ZIP)
     kind: str = "video"
     images: list = None  # مرشحو صور مرتبة عند image/gallery
+    # عناصر كاروسيل مختلط مرتبة [{"kind","candidate"}] -> ZIP واحد
+    items: list = None
     note: str = ""  # ملاحظة صدق (مختلط/جزئي) تصل المستخدم مع النتيجة
     thumbnail: str | None = None
 
     def __post_init__(self):
         if self.images is None:
             self.images = []
+        if self.items is None:
+            self.items = []
 
 
 class InstagramBlocked(Exception):
@@ -350,6 +354,35 @@ def resolve_instagram(url: str, quality: str, is_canceled: CancelFn) -> Resolved
     stem = f"Instagram-{code}"
     page = fetch_page(canonical, parsers.is_instagram_host, "إنستغرام",
                       is_canceled=is_canceled)
+
+    # كاروسيل /p/ أولاً كما في التطبيق: كل العناصر المعروضة بالترتيب،
+    # صوراً وفيديو مختلطاً، في ZIP واحد. أخذ أول video_versions هنا
+    # كان يُسقط صور الكاروسيل المختلط كلها (ملاحظة وائل 2026-12-20).
+    if parsers.instagram_kind(url) == "p":
+        media = parsers.parse_instagram_media(
+            page.html, QUALITY_TIERS.get(quality, 0), quality == "mp3")
+        if media["carousel"] and media["items"]:
+            items = media["items"]
+            note = ""
+            if media["missing"]:
+                note = (f"تنبيه: إنستغرام ما عرض {media['missing']} من "
+                        f"عناصر المنشور، فنزّلنا المعروض فقط "
+                        f"({len(items)}).")
+            thumb = next(
+                (i["candidate"].url for i in items
+                 if i["kind"] == "image"), None)
+            if len(items) == 1 and items[0]["kind"] == "video":
+                return Resolved(items[0]["candidate"], page.final_url,
+                                stem, "إنستغرام", note=note)
+            if len(items) == 1:
+                return Resolved(
+                    None, page.final_url, stem, "إنستغرام", kind="image",
+                    images=[items[0]["candidate"]], note=note,
+                    thumbnail=thumb)
+            return Resolved(
+                None, page.final_url, stem, "إنستغرام", kind="gallery",
+                items=items, note=note, thumbnail=thumb)
+
     candidates = parsers.parse_video_versions(page.html)
     if candidates:
         chosen = parsers.select_candidate(
@@ -358,23 +391,19 @@ def resolve_instagram(url: str, quality: str, is_canceled: CancelFn) -> Resolved
         assert chosen is not None
         return Resolved(chosen, page.final_url, stem, "إنستغرام")
 
-    # منشور صور /p/ (مفرد أو كاروسيل): كل الصور بأعلى دقة، والألبوم
-    # ZIP واحد. لا نلمس /reel/ و/tv/ أبداً هنا: غياب فيديوهما حجب لا
-    # صورة. ومنشور فيديو /p/ حُجب فيديوه (علامات فيديو بلا مرشحين)
-    # لا نسلّم غلافه صورةً بصمت؛ يكمل لمسار الحجب الصريح أدناه.
-    if parsers.instagram_kind(url) == "p" and not _instagram_video_markers(page.html):
-        parsed_images = parsers.parse_instagram_images(page.html)
-        if parsed_images["images"]:
-            images = parsed_images["images"]
-            note = ""
-            if parsed_images["video_children"]:
-                note = ("هذا المنشور مختلط (صور وفيديو)؛ نزّلنا الصور "
-                        f"كلها ({len(images)})، وفيديوهات المنشور لم "
-                        "تُضمَّن.")
+    # صورة مفردة /p/: بأعلى دقة. لا نلمس /reel/ و/tv/ أبداً هنا: غياب
+    # فيديوهما حجب لا صورة. ومنشور فيديو /p/ حُجب فيديوه (علامات
+    # فيديو بلا مرشحين) لا نسلّم غلافه صورةً بصمت؛ يكمل للحجب أدناه.
+    if parsers.instagram_kind(url) == "p" \
+            and not _instagram_video_markers(page.html):
+        media = parsers.parse_instagram_media(page.html)
+        images = [i["candidate"] for i in media["items"]
+                  if i["kind"] == "image"]
+        if images:
             return Resolved(
                 None, page.final_url, stem, "إنستغرام",
                 kind="gallery" if len(images) > 1 else "image",
-                images=images, note=note,
+                images=images,
             )
 
     embed_html = None
@@ -792,13 +821,29 @@ def native_preview(url: str) -> dict:
         thumbnail = None
     title = parsers.parse_og_tag(page.html, "og:title") or parsers.parse_html_title(page.html)
     kind, count = "video", 1
-    if platform == "إنستغرام" and parsers.instagram_kind(url) == "p" \
-            and not _instagram_video_markers(page.html):
-        parsed_images = parsers.parse_instagram_images(page.html)
-        if parsed_images["images"]:
-            count = len(parsed_images["images"])
-            kind = "gallery" if count > 1 else "image"
-            thumbnail = thumbnail or parsed_images["images"][0].url
+    image_count = video_count = 0
+    if platform == "إنستغرام" and parsers.instagram_kind(url) == "p":
+        media = parsers.parse_instagram_media(page.html)
+        if media["carousel"] and media["items"]:
+            # كاروسيل ولو مختلطاً: العدد الكلي وتفصيله صورة/فيديو
+            count = len(media["items"])
+            image_count = sum(1 for i in media["items"]
+                              if i["kind"] == "image")
+            video_count = count - image_count
+            kind = "gallery" if count > 1 else (
+                "image" if image_count else "video")
+            first_image = next(
+                (i["candidate"].url for i in media["items"]
+                 if i["kind"] == "image"), None)
+            thumbnail = thumbnail or first_image
+        elif not _instagram_video_markers(page.html):
+            images = [i["candidate"] for i in media["items"]
+                      if i["kind"] == "image"]
+            if images:
+                count = len(images)
+                image_count = count
+                kind = "gallery" if count > 1 else "image"
+                thumbnail = thumbnail or images[0].url
     return {
         "platform": platform,
         "title": title,
@@ -807,6 +852,8 @@ def native_preview(url: str) -> dict:
         "approx_size": None,
         "kind": kind,
         "count": count,
+        "image_count": image_count,
+        "video_count": video_count,
     }
 
 

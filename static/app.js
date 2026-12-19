@@ -130,8 +130,15 @@ els.shareAutoToggle.addEventListener("change", () => {
 let previewSeq = 0;
 let previewTimer = null;
 let lastPreview = null; // {url, platform, title, thumbnail, approx_size}
-function kindLabel(kind, count) {
-  if (kind === "gallery") return "ألبوم صور: " + (count || "") + " صور — بيتنزّل كملف ZIP واحد";
+function kindLabel(kind, count, imageCount, videoCount) {
+  if (kind === "gallery") {
+    if (videoCount > 0 && imageCount > 0)
+      return "ألبوم مختلط: " + count + " عناصر (" + imageCount + " صور و"
+        + videoCount + " فيديو) — بيتنزّل كملف ZIP واحد، والجودة للفيديو";
+    if (videoCount > 0)
+      return "ألبوم فيديو: " + count + " فيديوهات — بيتنزّل كملف ZIP واحد";
+    return "ألبوم صور: " + (count || "") + " صور — بيتنزّل كملف ZIP واحد";
+  }
   if (kind === "image") return "صورة بأعلى دقة";
   return "";
 }
@@ -168,7 +175,8 @@ async function loadPreview(url) {
     if (seq !== previewSeq) return;
     lastPreview = { url, platform: d.platform || null, title: d.title || null,
                     thumbnail: d.thumbnail || null, approx_size: d.approx_size ?? null,
-                    kind: d.kind || "video", count: d.count || 1 };
+                    kind: d.kind || "video", count: d.count || 1,
+                    image_count: d.image_count || 0, video_count: d.video_count || 0 };
     els.previewNote.hidden = true;
     const dur = fmtDuration(d.duration), siz = fmtSize(d.approx_size, true);
     if (d.thumbnail) { els.thumb.src = d.thumbnail; els.thumb.hidden = false; }
@@ -176,10 +184,11 @@ async function loadPreview(url) {
     els.title.textContent = d.title || ""; els.title.hidden = !d.title;
     els.duration.textContent = dur; els.duration.hidden = !dur;
     els.size.textContent = siz; els.size.hidden = !siz;
-    const klabel = kindLabel(d.kind, d.count);
+    const klabel = kindLabel(d.kind, d.count, d.image_count, d.video_count);
     els.previewKind.textContent = klabel; els.previewKind.hidden = !klabel;
-    /* الصور بأعلى دقة دائماً: لا جودة ولا MP3 لها */
-    setQualityEnabled(!(d.kind === "image" || d.kind === "gallery"));
+    /* الصور بأعلى دقة دائماً؛ الجودة للفيديو وحده في الألبوم المختلط */
+    setQualityEnabled(!(d.kind === "image"
+      || (d.kind === "gallery" && !(d.video_count > 0))));
     if (d.platform) { els.platform.hidden = false; els.platform.textContent = "المنصة: " + d.platform; }
     els.preview.hidden = !(d.thumbnail || d.title || dur || siz || klabel);
   } catch (e) {
@@ -364,7 +373,7 @@ function renderHistory() {
     const meta = document.createElement("p");
     meta.className = "history-meta";
     const kindText = historyKind(item) === "gallery"
-      ? "ألبوم صور" + (item.count ? " (" + item.count + ")" : "") + " • ZIP"
+      ? "ألبوم" + (item.count ? " (" + item.count + ")" : "") + " • ZIP"
       : historyKind(item) === "image" ? "صورة بأعلى دقة"
       : QUALITY_LABELS[item.quality] || item.quality;
     meta.textContent = [item.platform, kindText,
@@ -485,7 +494,8 @@ async function fetchPreviewFor(item) {
     const d = await postJson("/api/preview", { url: item.url });
     item.preview = { platform: d.platform || null, title: d.title || null,
                      thumbnail: d.thumbnail || null, approx_size: d.approx_size ?? null,
-                     kind: d.kind || "video", count: d.count || 1 };
+                     kind: d.kind || "video", count: d.count || 1,
+                    image_count: d.image_count || 0, video_count: d.video_count || 0 };
     renderQueue();
   } catch { /* المعاينة اختيارية */ }
 }
@@ -518,7 +528,8 @@ function renderQueue() {
     meta.className = "queue-meta";
     const u = validUrl(item.url);
     meta.textContent = [pv.platform || (u && platformName(u)) || "رابط عام",
-      kindLabel(item.kind || pv.kind, item.count || pv.count)
+      kindLabel(item.kind || pv.kind, item.count || pv.count,
+        pv.image_count, pv.video_count)
         || QUALITY_LABELS[item.quality] || item.quality, statusLabel(item),
       item.status === "running" ? Math.round(item.progress) + "٪" : "",
       item.size ? fmtSize(item.size, false).replace("الحجم: ", "") : ""]
