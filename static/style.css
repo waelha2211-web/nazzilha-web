@@ -188,3 +188,44 @@ textarea#url { resize: vertical; min-height: 52px; font-family: inherit; }
 .setting { display: flex; gap: 10px; align-items: flex-start; cursor: pointer; margin-bottom: 12px; }
 .setting input { width: 20px; height: 20px; margin-top: 4px; accent-color: var(--gold); flex: none; }
 .setting-row { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+
+/* تنقّل علوي وفرز/بحث/مفضلة السجل (مساواة بالتطبيق، لآيفون خصوصاً) */
+.topnav {
+  position: sticky; top: calc(8px + env(safe-area-inset-top)); z-index: 20;
+  display: flex; gap: 8px; overflow-x: auto; padding: 8px;
+  margin-bottom: 16px; border-radius: 999px;
+  background: rgba(7, 16, 46, 0.88); border: 1px solid rgba(217, 169, 60, 0.4);
+  backdrop-filter: blur(10px); -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+}
+.topnav::-webkit-scrollbar { display: none; }
+.nav-pill, .filter-pill {
+  flex: none; font: inherit; font-weight: 700; cursor: pointer;
+  padding: 8px 16px; border-radius: 999px; color: var(--ink);
+  background: rgba(4, 8, 29, 0.55); border: 1px solid rgba(185, 192, 221, 0.4);
+  -webkit-tap-highlight-color: transparent;
+}
+.nav-pill.is-active, .filter-pill.is-active {
+  background: linear-gradient(180deg, var(--gold-2), var(--gold));
+  color: #231a02; border-color: transparent;
+}
+section.card { scroll-margin-top: calc(76px + env(safe-area-inset-top)); }
+.history-filters { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
+.filter-pill { padding: 6px 14px; font-size: 0.95rem; }
+.filter-pill .count { opacity: 0.75; font-variant-numeric: tabular-nums; }
+.history-search {
+  width: 100%; font: inherit; font-size: 16px; /* يمنع زوم سفاري */
+  padding: 11px 14px; margin-bottom: 12px; border-radius: 12px;
+  border: 1px solid rgba(185, 192, 221, 0.4);
+  background: rgba(4, 8, 29, 0.75); color: var(--ink);
+}
+.history-search:focus { outline: 2px solid var(--gold); outline-offset: 1px; border-color: transparent; }
+.history-actions { display: flex; flex-direction: column; gap: 8px; flex: none; align-items: stretch; }
+.fav-btn {
+  font-size: 1.25rem; line-height: 1; padding: 7px 12px; border-radius: 12px;
+  background: rgba(4, 8, 29, 0.5); color: var(--muted);
+  border: 1px solid rgba(217, 169, 60, 0.45); cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+.fav-btn.is-fav { color: var(--gold-2); border-color: var(--gold); }
+.empty-state { color: var(--muted); text-align: center; padding: 18px 8px; margin: 0; }

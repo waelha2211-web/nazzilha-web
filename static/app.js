@@ -12,6 +12,7 @@ const els = {
   downloadBtn: $("downloadBtn"), queueBtn: $("queueBtn"),
   queueCard: $("queueCard"), queueList: $("queueList"),
   historyCard: $("historyCard"), historyList: $("historyList"),
+  historySearch: $("historySearch"), historyEmpty: $("historyEmpty"),
   clearHistoryBtn: $("clearHistoryBtn"),
   shareAutoToggle: $("shareAutoToggle"), notifyBtn: $("notifyBtn"), notifyNote: $("notifyNote"),
   error: $("error"), notice: $("notice"), installBtn: $("installBtn"),
@@ -224,23 +225,85 @@ document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible") autoPasteOnFocus();
 });
 
-/* ---------- السجل المحلي ---------- */
+/* ---------- السجل المحلي: مفضلة وفرز وبحث (مساواة بالتطبيق) ---------- */
+function normalizeHistoryItem(item) {
+  /* ترحيل: سجلات قديمة بلا حقل مفضلة تصبح غير مفضلة دون فقدان أي حقل */
+  if (!item || typeof item !== "object") return null;
+  return { ...item, favorite: item.favorite === true };
+}
 function loadHistory() {
   const h = lsGet(LS.history, []);
-  return Array.isArray(h) ? h : [];
+  if (!Array.isArray(h)) return [];
+  return h.map(normalizeHistoryItem).filter(Boolean);
 }
 function saveHistory(h) { lsSet(LS.history, h.slice(0, 20)); }
 function addHistory(entry) {
   const h = loadHistory();
-  h.unshift(entry);
+  h.unshift(normalizeHistoryItem(entry));
   saveHistory(h);
   renderHistory();
 }
+const AUDIO_EXT = /\.(mp3|m4a|opus|aac|ogg|wav)$/i;
+function isAudioItem(item) {
+  return item.quality === "mp3" || AUDIO_EXT.test(item.filename || "");
+}
+function normalizeSearch(text) {
+  return String(text || "").toLowerCase()
+    .replace(/[\u064B-\u0652\u0640]/g, "")   // تشكيل وتطويل عربي
+    .replace(/[إأآ]/g, "ا").replace(/ة/g, "ه").replace(/ى/g, "ي")
+    .trim();
+}
+function historyMatches(item, filter, query) {
+  if (filter === "video" && isAudioItem(item)) return false;
+  if (filter === "audio" && !isAudioItem(item)) return false;
+  if (filter === "favorites" && !item.favorite) return false;
+  const q = normalizeSearch(query);
+  if (!q) return true;
+  const hay = normalizeSearch([item.filename, item.title, item.platform].filter(Boolean).join(" "));
+  return q.split(/\s+/).every((word) => hay.includes(word));
+}
+function historyCounts(h) {
+  return {
+    all: h.length,
+    video: h.filter((i) => !isAudioItem(i)).length,
+    audio: h.filter(isAudioItem).length,
+    favorites: h.filter((i) => i.favorite).length,
+  };
+}
+let historyFilter = "all";
+function setHistoryFilter(filter) {
+  historyFilter = filter;
+  document.querySelectorAll(".filter-pill").forEach((b) =>
+    b.classList.toggle("is-active", b.dataset.filter === filter));
+  renderHistory();
+}
+document.querySelectorAll(".filter-pill").forEach((b) =>
+  b.addEventListener("click", () => setHistoryFilter(b.dataset.filter)));
+els.historySearch.addEventListener("input", renderHistory);
+
+const EMPTY_STATES = {
+  all: "لسا ما في تنزيلات بالسجل 🌙 نزّل أول فيديو وبيظهر هون.",
+  video: "ما في فيديوهات بالسجل بعد.",
+  audio: "ما في صوتيات بالسجل بعد — جرّب جودة MP3.",
+  favorites: "ما في مفضلة بعد ♥ كبس القلب على أي بطاقة بالسجل.",
+};
 function renderHistory() {
   const h = loadHistory();
-  els.historyCard.hidden = !h.length;
+  const counts = historyCounts(h);
+  document.querySelectorAll("[data-count]").forEach((el) => {
+    el.textContent = counts[el.dataset.count] ? "(" + counts[el.dataset.count] + ")" : "";
+  });
+  const query = els.historySearch.value;
+  const visible = h.map((item, idx) => ({ item, idx }))
+    .filter(({ item }) => historyMatches(item, historyFilter, query));
   els.historyList.textContent = "";
-  h.forEach((item, idx) => {
+  els.historyEmpty.hidden = visible.length > 0;
+  if (!visible.length) {
+    els.historyEmpty.textContent = (h.length && normalizeSearch(query))
+      ? "ما لقينا شي بيطابق بحثك — جرّب كلمة تانية."
+      : EMPTY_STATES[historyFilter];
+  }
+  visible.forEach(({ item, idx }) => {
     const card = document.createElement("div");
     card.className = "history-item";
     if (item.thumbnail) {
@@ -251,7 +314,7 @@ function renderHistory() {
     } else {
       const ph = document.createElement("div");
       ph.className = "thumb-placeholder";
-      ph.textContent = item.quality === "mp3" ? "♪" : "▶";
+      ph.textContent = isAudioItem(item) ? "♪" : "▶";
       card.appendChild(ph);
     }
     const body = document.createElement("div");
@@ -265,6 +328,22 @@ function renderHistory() {
       fmtSize(item.size, false).replace("الحجم: ", ""), fmtDate(item.at)]
       .filter(Boolean).join(" • ");
     body.append(name, meta);
+
+    const actions = document.createElement("div");
+    actions.className = "history-actions";
+    const fav = document.createElement("button");
+    fav.type = "button";
+    fav.className = "fav-btn" + (item.favorite ? " is-fav" : "");
+    fav.textContent = item.favorite ? "♥" : "♡";
+    fav.setAttribute("aria-pressed", item.favorite ? "true" : "false");
+    fav.setAttribute("aria-label", item.favorite ? "إزالة من المفضلة" : "إضافة إلى المفضلة");
+    fav.title = item.favorite ? "إزالة من المفضلة" : "إضافة إلى المفضلة";
+    fav.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const list = loadHistory();
+      if (list[idx]) { list[idx].favorite = !list[idx].favorite; saveHistory(list); }
+      renderHistory();
+    });
     const del = document.createElement("button");
     del.type = "button"; del.className = "btn btn-ghost btn-small";
     del.textContent = "حذف";
@@ -272,18 +351,32 @@ function renderHistory() {
       e.stopPropagation();
       const list = loadHistory(); list.splice(idx, 1); saveHistory(list); renderHistory();
     });
-    card.append(body, del);
+    actions.append(fav, del);
+    card.append(body, actions);
     card.title = "إعادة ملء الرابط الأصلي";
     card.addEventListener("click", () => {
       if (item.url) {
         fillUrl(item.url, "رجّعنا الرابط من السجل — اضغط «نزّلها الآن» لتحميله من جديد.");
-        window.scrollTo({ top: 0, behavior: "smooth" });
+        document.getElementById("homeSection")
+          .scrollIntoView({ behavior: "smooth", block: "start" });
       }
     });
     els.historyList.appendChild(card);
   });
 }
 els.clearHistoryBtn.addEventListener("click", () => { saveHistory([]); renderHistory(); });
+
+/* ---------- التنقّل العلوي بين الأقسام ---------- */
+document.querySelectorAll(".nav-pill").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll(".nav-pill").forEach((b) =>
+      b.classList.toggle("is-active", b === btn));
+    if (btn.dataset.navFilter) setHistoryFilter(btn.dataset.navFilter);
+    else if (btn.dataset.nav === "historyCard") setHistoryFilter("all");
+    const target = document.getElementById(btn.dataset.nav);
+    if (target) target.scrollIntoView({ behavior: "smooth", block: "start" });
+  });
+});
 
 /* ---------- إشعارات المتصفح (بإذن المستخدم فقط) ---------- */
 function refreshNotifyUi() {

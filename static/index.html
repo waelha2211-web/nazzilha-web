@@ -25,7 +25,15 @@
     <p class="tagline">الصق رابط الفيديو… وخليه عندك على الهاتف 🌙</p>
   </header>
 
-  <section class="card" aria-label="تحميل فيديو">
+  <nav class="topnav" aria-label="أقسام نزّلها">
+    <button type="button" class="nav-pill is-active" data-nav="homeSection">الرئيسية</button>
+    <button type="button" class="nav-pill" data-nav="historyCard">السجل</button>
+    <button type="button" class="nav-pill" data-nav="historyCard" data-nav-filter="favorites">المفضلة ♥</button>
+    <button type="button" class="nav-pill" data-nav="settingsCard">الإعدادات</button>
+    <button type="button" class="nav-pill" data-nav="aboutCard">حول</button>
+  </nav>
+
+  <section class="card" id="homeSection" aria-label="تحميل فيديو">
     <label class="field-label" for="url">رابط الفيديو (أو روابط، كل رابط بسطر)</label>
     <div class="url-row">
       <textarea id="url" rows="2" inputmode="url" autocomplete="off" autocapitalize="off"
@@ -72,17 +80,26 @@
       ثم «حفظ في الملفات»، أو من التنزيلات اختر «حفظ الفيديو» ليصل إلى الصور إن ظهر الخيار.</p>
   </section>
 
-  <section class="card" id="historyCard" aria-label="سجل التنزيلات" hidden>
+  <section class="card" id="historyCard" aria-label="سجل التنزيلات">
     <div class="section-head">
-      <h2 class="section-title">آخر التنزيلات</h2>
+      <h2 class="section-title">سجل التنزيلات</h2>
       <button id="clearHistoryBtn" type="button" class="btn btn-ghost btn-small">مسح السجل</button>
     </div>
+    <div class="history-filters" role="group" aria-label="فرز السجل">
+      <button type="button" class="filter-pill is-active" data-filter="all">الكل <span class="count" data-count="all"></span></button>
+      <button type="button" class="filter-pill" data-filter="video">فيديوهات <span class="count" data-count="video"></span></button>
+      <button type="button" class="filter-pill" data-filter="audio">صوتيات <span class="count" data-count="audio"></span></button>
+      <button type="button" class="filter-pill" data-filter="favorites">المفضلة ♥ <span class="count" data-count="favorites"></span></button>
+    </div>
+    <input id="historySearch" class="history-search" type="search" inputmode="search"
+           autocomplete="off" placeholder="ابحث بالاسم أو المنصة…" aria-label="بحث في السجل بالاسم">
     <div id="historyList"></div>
+    <p id="historyEmpty" class="empty-state" hidden></p>
     <p class="note">السجل محفوظ على جهازك فقط ولا يصل إلى الخادم، والملفات نفسها
       لا تُخزّن هنا؛ النقر على بطاقة يعيد ملء رابطها الأصلي لتحميله من جديد.</p>
   </section>
 
-  <section class="card" aria-label="الإعدادات">
+  <section class="card" id="settingsCard" aria-label="الإعدادات">
     <h2 class="section-title">الإعدادات</h2>
     <label class="setting">
       <input type="checkbox" id="shareAutoToggle" checked>
@@ -95,8 +112,8 @@
     <p class="note" id="notifyNote" hidden></p>
   </section>
 
-  <section class="card info">
-    <h2>كيف بتشتغل؟</h2>
+  <section class="card info" id="aboutCard" aria-label="حول نزّلها">
+    <h2>حول «نزّلها» وكيف بتشتغل؟</h2>
     <ol>
       <li>انسخ رابط الفيديو من التطبيق (مشاركة ← نسخ الرابط)، أو شاركه مباشرة إلى «نزّلها» المثبتة على أندرويد.</li>
       <li>الصقه هنا واختر الجودة، أو الصق روابط عدة كلٌّ بسطر لقائمة الانتظار.</li>
