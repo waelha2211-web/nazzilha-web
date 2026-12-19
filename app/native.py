@@ -1,12 +1,14 @@
 """المسارات الأصلية لإنستغرام وThreads وسناب شات (كما في تطبيق أندرويد)
-ولايكي على النمط نفسه: صفحة المنشور بـUser-Agent زاحف (لايكي: متصفح
-جوال، فالزاحف يحوّله للجذر بلا فيديو)، إعادة توجيه يدوية مقيّدة بمضيف
-المنصة، وملفات CDN من قوائم سماح فقط. لا روابط CDN في الردود أو السجلات.
+ولايكي وكواي وفيميو وديلي موشن على النمط نفسه: صفحة المنشور بـUser-Agent
+زاحف (لايكي وكواي: متصفح جوال؛ فيميو وديلي موشن: مشغّل مضمّن بكوكيز
+ومرجع)، إعادة توجيه يدوية مقيّدة بمضيف المنصة، وملفات CDN من قوائم سماح
+فقط. لا روابط CDN موقعة ولا كوكيز في الردود أو السجلات.
 """
 from __future__ import annotations
 
 import gzip
 import http.client
+import json
 import logging
 import re
 import ssl
@@ -51,13 +53,20 @@ class Page:
 
 @dataclass
 class Resolved:
-    candidate: parsers.Candidate
+    # candidate لملف MP4 مباشر، أو hls_url لقائمة HLS رئيسية تُنزَّل
+    # عبر yt-dlp بترويساتها (فيميو/ديلي موشن) — واحد منهما فقط.
+    candidate: parsers.Candidate | None
     referer: str
     stem: str
     platform: str
     # اسم مستخدم سناب/لايكي إن عُرف من الرابط النهائي، لتوسيع صندوق
     # معالجة العلامة للأسماء الطويلة؛ None يعني هامشاً افتراضياً.
     username: str | None = None
+    hls_url: str | None = None
+    # ترويسات لازمة لتنزيل HLS (Referer/Cookie)؛ لا تُسجَّل ولا تُعرض.
+    http_headers: dict | None = None
+    title: str | None = None
+    duration: float | None = None
 
 
 class InstagramBlocked(Exception):
@@ -164,6 +173,125 @@ def _fetch_page_once(
                     pass
             return Page(raw.decode("utf-8", errors="replace"), current)
     raise UserError(f"رابط {platform_ar} حوّل مرات كثيرة دون الوصول إلى المنشور.")
+
+
+@dataclass
+class Resource:
+    status: int
+    text: str
+    final_url: str
+    cookies: dict
+
+
+def fetch_resource(
+    start_url: str,
+    host_check: Callable[[str | None], bool],
+    platform_ar: str,
+    user_agent: str = BROWSER_UA,
+    referer: str | None = None,
+    cookies: dict | None = None,
+    accept: str = "text/html,application/xhtml+xml",
+    is_canceled: CancelFn = lambda: False,
+) -> Resource:
+    """جلب مورد مشغّل (صفحة/JSON) بكوكيز ومرجع، مع إعادة محاولة عابرة.
+
+    بخلاف fetch_page يعيد كود الحالة كما هو (403 معلومة مهمة عند فيميو
+    وديلي موشن: حجب مركز بيانات/نطاق) بدل تحويله لخطأ فوري، ويجمع
+    كوكيز Set-Cookie لتمريرها للطلب التالي. إعادة التوجيه يدوية داخل
+    مضيفات المنصة فقط مع فحص SSRF لكل قفزة، وسقف حجم 3MB. الكوكيز
+    لا تُسجَّل ولا تخرج في الردود.
+    """
+    for attempt in range(3):
+        if is_canceled():
+            raise CanceledError()
+        try:
+            return _fetch_resource_once(
+                start_url, host_check, platform_ar, user_agent,
+                referer, dict(cookies or {}), accept, is_canceled,
+            )
+        except _TransientFetch:
+            if attempt == 2:
+                raise UserError(
+                    f"تعذر الاتصال بـ{platform_ar}، حاول مرة أخرى بعد قليل."
+                ) from None
+            time.sleep(0.5 * (attempt + 1))
+    raise UserError(f"تعذر الاتصال بـ{platform_ar}، حاول مرة أخرى بعد قليل.")
+
+
+def _fetch_resource_once(
+    start_url: str,
+    host_check: Callable[[str | None], bool],
+    platform_ar: str,
+    user_agent: str,
+    referer: str | None,
+    cookies: dict,
+    accept: str,
+    is_canceled: CancelFn,
+) -> Resource:
+    current = start_url
+    for _ in range(6):
+        if is_canceled():
+            raise CanceledError()
+        parsed = urlparse(current)
+        if parsed.scheme != "https" or not host_check(parsed.hostname):
+            raise RedirectBlockedError(
+                f"رابط {platform_ar} حوّل إلى مكان غير متوقع، "
+                "فأوقفت التحميل حفاظاً على الأمان."
+            )
+        assert_cdn_url_public(current)
+        headers = {
+            "User-Agent": user_agent,
+            "Accept": accept,
+            "Accept-Language": "ar,en;q=0.8",
+            "Accept-Encoding": "gzip",
+        }
+        if referer:
+            headers["Referer"] = referer
+        if cookies:
+            headers["Cookie"] = "; ".join(
+                f"{k}={v}" for k, v in cookies.items())
+        request = urllib.request.Request(current, headers=headers)
+        try:
+            response = _OPENER.open(request, timeout=20)
+        except urllib.error.HTTPError as exc:
+            response = exc
+        except (urllib.error.URLError, TimeoutError, OSError,
+                http.client.HTTPException):
+            raise _TransientFetch() from None
+        with response:
+            for raw_cookie in response.headers.get_all("Set-Cookie") or []:
+                pair = raw_cookie.split(";", 1)[0].strip()
+                if "=" in pair:
+                    name, value = pair.split("=", 1)
+                    if name.strip():
+                        cookies[name.strip()] = value.strip()
+            code = response.getcode() or 0
+            if code in _REDIRECT_CODES:
+                location = response.headers.get("Location")
+                if not location:
+                    raise UserError(f"رابط {platform_ar} حوّل دون وجهة واضحة.")
+                referer = current
+                current = urljoin(current, location)
+                continue
+            try:
+                raw = response.read(_PAGE_CAP + 1)[:_PAGE_CAP]
+            except (http.client.HTTPException, TimeoutError, OSError):
+                raise _TransientFetch() from None
+            if (response.headers.get("Content-Encoding") or "").lower() == "gzip":
+                try:
+                    raw = gzip.decompress(raw)
+                except OSError:
+                    pass
+            return Resource(
+                code, raw.decode("utf-8", errors="replace"), current, cookies
+            )
+    raise UserError(f"رابط {platform_ar} حوّل مرات كثيرة دون الوصول إلى الفيديو.")
+
+
+def _cookie_header(cookies: dict) -> str | None:
+    if not cookies:
+        return None
+    return "; ".join(f"{k}={v}" for k, v in cookies.items())
 
 
 # ------------------------------------------------------------------ resolve
@@ -319,10 +447,241 @@ def resolve_likee(url: str, is_canceled: CancelFn) -> Resolved:
     return Resolved(candidate, page.final_url, stem, "لايكي", username)
 
 
+_KWAI_NO_VIDEO = (
+    "ما لقيت فيديو عام في رابط كواي هذا. قد يكون حساباً أو خلاصة أو "
+    "بثاً مباشراً أو محتوى خاصاً/محذوفاً؛ الصق رابط فيديو كواي عام "
+    "(مثل kwai.com/@user/video/…)."
+)
+
+
+def _fetch_kwai_page(url: str, is_canceled: CancelFn) -> Page:
+    canonical = parsers.kwai_canonical_url(url)
+    if not canonical:
+        raise UserError("رابط كواي هذا غير مدعوم؛ الصق رابط فيديو عام من كواي.")
+    try:
+        return fetch_page(canonical, parsers.is_kwai_host, "كواي",
+                          user_agent=BROWSER_UA, is_canceled=is_canceled)
+    except RedirectBlockedError:
+        # رابط قصير حوّل خارج كواي (متجر/تطبيق): لا فيديو محدداً فيه
+        raise DefinitiveError(_KWAI_NO_VIDEO) from None
+
+
+def resolve_kwai(url: str, is_canceled: CancelFn) -> Resolved:
+    """كواي: MP4 مضمّن في صفحة الفيديو (نسخة واحدة كما يعطيها كواي)."""
+    page = _fetch_kwai_page(url, is_canceled)
+    candidate = parsers.parse_kwai_video(page.html)
+    if candidate is None:
+        raise DefinitiveError(_KWAI_NO_VIDEO)
+    video_id = parsers.kwai_video_id(page.final_url) \
+        or parsers.kwai_video_id(url)
+    return Resolved(candidate, page.final_url,
+                    f"Kwai-{video_id or 'video'}", "كواي")
+
+
+_BLOCK_MESSAGES = {
+    "password": "هذا الفيديو محمي بكلمة سر على {platform}، فلا يمكن تحميله.",
+    "private": "هذا الفيديو خاص على {platform}، فلا يمكن تحميله.",
+    "domain": (
+        "صاحب الفيديو قيّد تشغيله على مواقع محددة على {platform}، "
+        "فلا يمكن تحميله من هنا."
+    ),
+    "geo": "هذا الفيديو محجوب جغرافياً على {platform} في بلد الخادم، فلا يمكن تحميله.",
+    "blocked": "هذا الفيديو محجوب على {platform}، فلا يمكن تحميله.",
+}
+
+
+def _vimeo_config(url: str, is_canceled: CancelFn) -> tuple[dict, dict, str]:
+    """(إعدادات محلّلة، كوكيز، رابط المشغّل) عبر مشغّل فيميو المضمّن.
+
+    yt-dlp المجهول محجوب عند فيميو («web client only works when
+    logged-in»)، لكن صفحة المشغّل ثم /config بالكوكيز والمرجع تعطي
+    الملفات للفيديوهات العامة القابلة للتضمين (مثبت 2026-12-19).
+    403 من /config يعني غالباً خاصاً/مقيد النطاق أو حجب مركز بيانات.
+    """
+    video_id = parsers.vimeo_video_id(url)
+    if not video_id:
+        raise UserError("رابط فيميو هذا غير مدعوم؛ الصق رابط فيديو عام من فيميو.")
+    hash_part = parsers.vimeo_hash(url)
+    suffix = f"?h={hash_part}" if hash_part else ""
+    player_url = f"https://player.vimeo.com/video/{video_id}{suffix}"
+    watch_url = f"https://vimeo.com/{video_id}"
+    page = fetch_resource(player_url, parsers.is_vimeo_host, "فيميو",
+                          referer=watch_url, is_canceled=is_canceled)
+    if page.status == 404:
+        raise DefinitiveError("فيديو فيميو غير موجود أو خاص، فلا يمكن تحميله.")
+    config_res = fetch_resource(
+        f"https://player.vimeo.com/video/{video_id}/config{suffix}",
+        parsers.is_vimeo_host, "فيميو",
+        referer=player_url, cookies=page.cookies,
+        accept="application/json", is_canceled=is_canceled,
+    )
+    if config_res.status == 404:
+        raise DefinitiveError("فيديو فيميو غير موجود أو خاص، فلا يمكن تحميله.")
+    if config_res.status in (401, 403):
+        raise UserError(
+            "فيميو رفض إعطاء ملفات هذا الفيديو (HTTP "
+            f"{config_res.status})؛ قد يكون خاصاً أو محمياً أو مقيداً "
+            "بنطاق مواقع محددة، أو أن فيميو يحجب خادم التحميل. جرّب "
+            "فيديو فيميو عاماً آخر."
+        )
+    if config_res.status < 200 or config_res.status >= 300:
+        raise UserError(
+            f"فيميو رد بخطأ (HTTP {config_res.status}). حاول مرة أخرى بعد قليل."
+        )
+    try:
+        config = json.loads(config_res.text)
+    except ValueError:
+        raise UserError("تعذر قراءة بيانات فيديو فيميو، حاول مرة أخرى بعد قليل.") \
+            from None
+    return parsers.parse_vimeo_config(config), config_res.cookies, player_url
+
+
+def resolve_vimeo(url: str, quality: str, is_canceled: CancelFn) -> Resolved:
+    parsed, cookies, player_url = _vimeo_config(url, is_canceled)
+    video_id = parsers.vimeo_video_id(url) or "video"
+    stem = f"Vimeo-{video_id}"
+    if parsed["progressive"]:
+        chosen = parsers.select_candidate(
+            parsed["progressive"], QUALITY_TIERS.get(quality, 0),
+            quality == "mp3",
+        )
+        assert chosen is not None
+        return Resolved(chosen, player_url, stem, "فيميو",
+                        title=parsed["title"], duration=parsed["duration"])
+    if parsed["hls_url"]:
+        headers = {"Referer": player_url}
+        cookie = _cookie_header(cookies)
+        if cookie:
+            headers["Cookie"] = cookie
+        return Resolved(None, player_url, stem, "فيميو",
+                        hls_url=parsed["hls_url"], http_headers=headers,
+                        title=parsed["title"], duration=parsed["duration"])
+    if parsed["error_kind"]:
+        raise DefinitiveError(
+            _BLOCK_MESSAGES[parsed["error_kind"]].format(platform="فيميو"))
+    raise UserError(
+        "ما لقيت ملفات تحميل لهذا الفيديو على فيميو؛ قد يكون مقيداً "
+        "أو غير قابل للتضمين. جرّب فيديو فيميو عاماً آخر."
+    )
+
+
+def _dailymotion_metadata(
+    url: str, is_canceled: CancelFn,
+) -> tuple[dict, dict, str]:
+    """(بيانات وصفية محلّلة، كوكيز، رابط التضمين) من مشغّل ديلي موشن.
+
+    yt-dlp يحتاج بصمة متصفح عند ديلي موشن وقائمة HLS ترد 403 من
+    مراكز البيانات غالباً، لكن صفحة التضمين ثم /player/metadata
+    بالكوكيز والمرجع تعطي العنوان والمدة وقائمة HLS الرئيسية
+    (مثبت 2026-12-19). 403 صريح يُقال كما هو، لا فشل صامت.
+    """
+    video_id = parsers.dailymotion_video_id(url)
+    if not video_id:
+        raise UserError(
+            "رابط ديلي موشن هذا غير مدعوم؛ الصق رابط فيديو عام من ديلي موشن.")
+    embed_url = f"https://www.dailymotion.com/embed/video/{video_id}"
+    watch_url = f"https://www.dailymotion.com/video/{video_id}"
+    page = fetch_resource(embed_url, parsers.is_dailymotion_host,
+                          "ديلي موشن", referer=watch_url,
+                          is_canceled=is_canceled)
+    if page.status == 404:
+        raise DefinitiveError(
+            "فيديو ديلي موشن غير موجود أو خاص، فلا يمكن تحميله.")
+    meta_res = fetch_resource(
+        f"https://www.dailymotion.com/player/metadata/video/{video_id}",
+        parsers.is_dailymotion_host, "ديلي موشن",
+        referer=embed_url, cookies=page.cookies,
+        accept="application/json", is_canceled=is_canceled,
+    )
+    if meta_res.status == 404:
+        raise DefinitiveError(
+            "فيديو ديلي موشن غير موجود أو خاص، فلا يمكن تحميله.")
+    if meta_res.status in (401, 403):
+        raise UserError(
+            "ديلي موشن رفض إعطاء بيانات هذا الفيديو (HTTP "
+            f"{meta_res.status})؛ ديلي موشن يحجب خوادم مراكز البيانات "
+            "غالباً، أو أن الفيديو خاص/محجوب. جرّب مرة أخرى بعد قليل "
+            "أو فيديو عاماً آخر."
+        )
+    if meta_res.status < 200 or meta_res.status >= 300:
+        raise UserError(
+            f"ديلي موشن رد بخطأ (HTTP {meta_res.status}). "
+            "حاول مرة أخرى بعد قليل."
+        )
+    try:
+        meta = json.loads(meta_res.text)
+    except ValueError:
+        raise UserError(
+            "تعذر قراءة بيانات فيديو ديلي موشن، حاول مرة أخرى بعد قليل."
+        ) from None
+    return parsers.parse_dailymotion_metadata(meta), meta_res.cookies, embed_url
+
+
+def resolve_dailymotion(url: str, is_canceled: CancelFn) -> Resolved:
+    parsed, cookies, embed_url = _dailymotion_metadata(url, is_canceled)
+    video_id = parsers.dailymotion_video_id(url) or "video"
+    if parsed["master_url"]:
+        headers = {"Referer": embed_url}
+        cookie = _cookie_header(cookies)
+        if cookie:
+            headers["Cookie"] = cookie
+        return Resolved(None, embed_url, f"Dailymotion-{video_id}",
+                        "ديلي موشن", hls_url=parsed["master_url"],
+                        http_headers=headers, title=parsed["title"],
+                        duration=parsed["duration"])
+    if parsed["error_kind"]:
+        raise DefinitiveError(
+            _BLOCK_MESSAGES[parsed["error_kind"]].format(
+                platform="ديلي موشن"))
+    raise UserError(
+        "ما لقيت ملفات تحميل لهذا الفيديو على ديلي موشن؛ قد يكون "
+        "خاصاً أو محجوباً جغرافياً أو محمياً. جرّب فيديو عاماً آخر."
+    )
+
+
 # ------------------------------------------------------------------ preview
 
 def native_preview(url: str) -> dict:
-    """معاينة og:title/og:image من صفحة المنصة؛ المدة والحجم غير معروفين (None)."""
+    """معاينة من صفحة المنصة أو بيانات مشغّلها؛ الغائب يبقى None، لا اختراع."""
+    if parsers.is_kwai_url(url):
+        page = _fetch_kwai_page(url, lambda: False)
+        if parsers.parse_kwai_video(page.html) is None:
+            raise DefinitiveError(_KWAI_NO_VIDEO)
+        return {
+            "platform": "كواي",
+            "title": (parsers.parse_og_tag(page.html, "og:title")
+                      or parsers.parse_html_title(page.html)),
+            "thumbnail": parsers.parse_kwai_thumbnail(page.html),
+            "duration": None,
+            "approx_size": None,
+        }
+    if parsers.is_vimeo_url(url):
+        parsed, _cookies, _player = _vimeo_config(url, lambda: False)
+        if not parsed["progressive"] and not parsed["hls_url"] \
+                and parsed["error_kind"]:
+            raise DefinitiveError(
+                _BLOCK_MESSAGES[parsed["error_kind"]].format(
+                    platform="فيميو"))
+        return {
+            "platform": "فيميو",
+            "title": parsed["title"],
+            "thumbnail": parsed["thumbnail"],
+            "duration": parsed["duration"],
+            "approx_size": None,
+        }
+    if parsers.is_dailymotion_url(url):
+        parsed, _cookies, _embed = _dailymotion_metadata(url, lambda: False)
+        if not parsed["master_url"] and parsed["error_kind"]:
+            raise DefinitiveError(
+                _BLOCK_MESSAGES[parsed["error_kind"]].format(
+                    platform="ديلي موشن"))
+        return {
+            "platform": "ديلي موشن",
+            "title": parsed["title"],
+            "thumbnail": parsed["thumbnail"],
+            "duration": parsed["duration"],
+            "approx_size": None,
+        }
     if parsers.is_likee_url(url):
         page = _fetch_likee_page(url, lambda: False)
         if parsers.parse_likee_video(page.html) is None:
@@ -376,6 +735,8 @@ def _allowed_media_url(url: str) -> bool:
         parsers.is_allowed_cdn_mp4(url)
         or parsers.is_allowed_snap_media(url)
         or parsers.is_allowed_likee_media(url)
+        or parsers.is_allowed_kwai_media(url)
+        or parsers.is_allowed_vimeo_media(url)
     )
 
 

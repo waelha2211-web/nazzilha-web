@@ -36,6 +36,7 @@ _PLATFORM_BY_HOST = [
     (("threads.com", "threads.net"), "ثريدز"),
     (("snapchat.com",), "سناب شات"),
     (("likee.video", "likee.onelink.me"), "لايكي"),
+    (("kwai.com", "kw.ai", "kwai-video.com"), "كواي"),
     (("vimeo.com",), "فيميو"),
     (("dailymotion.com", "dai.ly"), "ديلي موشن"),
     (("twitch.tv",), "تويتش"),
@@ -579,6 +580,20 @@ def _format_selector(quality: str) -> tuple[str, list[str]]:
     return "bv*+ba/b", sort
 
 
+def _impersonate_option() -> dict:
+    """بصمة متصفح كروم لyt-dlp إن توفر curl-cffi (ديلي موشن يشترطها).
+
+    غياب المكتبة لا يُفشل شيئاً: نرجع بلا بصمة ويبقى المسار الأصلي
+    هو الأساس. لا تُستخدم إلا لفيميو/ديلي موشن وقوائم HLS منهما.
+    """
+    try:
+        from yt_dlp.networking.impersonate import ImpersonateTarget
+
+        return {"impersonate": ImpersonateTarget.from_str("chrome")}
+    except Exception:  # noqa: BLE001 - بصمة اختيارية، لا كسر للخدمة
+        return {}
+
+
 def _ydl_options(extra: dict | None = None) -> dict:
     opts: dict = {
         "noplaylist": True,
@@ -625,7 +640,20 @@ def map_ytdlp_error(exc: Exception, platform: str) -> UserError:
         return UserError(
             f"{platform} طلب تسجيل الدخول لهذا المحتوى، فلا يمكن تحميله مباشرة."
         )
-    if any(k in text for k in ("age", "18 years", "confirm your age")):
+    if "drm" in text:
+        return UserError(
+            f"هذا الفيديو على {platform} محمي بـDRM، فلا يمكن تحميله "
+            "مباشرة؛ جرّب فيديو آخر غير محمي."
+        )
+    if "403" in text or "forbidden" in text:
+        return UserError(
+            f"{platform} رفض التحميل من خادمنا (HTTP 403)؛ بعض المنصات "
+            "تحجب خوادم مراكز البيانات أو تقيّد هذا المحتوى. جرّب مرة "
+            "أخرى بعد قليل أو رابطاً عاماً آخر."
+        )
+    if any(k in text for k in ("age-restricted", "age restricted",
+                               "confirm your age", "18 years",
+                               "inappropriate for some users")):
         return UserError(f"هذا المحتوى على {platform} مقيد بالعمر، فلا يمكن تحميله.")
     if any(k in text for k in ("copyright", "blocked in your country",
                                "not available in your country", "geo")):
@@ -667,6 +695,8 @@ def ytdlp_preview(url: str) -> dict:
 
     fmt, sort = _format_selector("best")
     opts = _ydl_options({"format": fmt, "format_sort": sort, "skip_download": True})
+    if platform_label(url) in ("فيميو", "ديلي موشن"):
+        opts.update(_impersonate_option())
     platform = platform_label(url)
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
@@ -705,11 +735,20 @@ def ytdlp_download(
     on_progress: ProgressFn,
     is_canceled: CancelFn,
     deadline: float,
+    http_headers: dict | None = None,
+    impersonate: bool = False,
+    platform: str | None = None,
 ) -> tuple[Path, str | None]:
-    """تحميل عبر yt-dlp بتقدم حقيقي وإلغاء فعلي؛ يعيد (الملف، العنوان)."""
+    """تحميل عبر yt-dlp بتقدم حقيقي وإلغاء فعلي؛ يعيد (الملف، العنوان).
+
+    http_headers لقوائم HLS من مشغّلات فيميو/ديلي موشن (Referer/Cookie
+    من جلسة المشغّل)؛ لا تُسجَّل أبداً. impersonate بصمة كروم حيث
+    تشترطها المنصة. درجات الجودة تختار متغير HLS المناسب بمحددات
+    التنسيق نفسها، وMP3 من أفضل صوت أو الصوت المدمج.
+    """
     import yt_dlp
 
-    platform = platform_label(url)
+    platform = platform or platform_label(url)
     fmt, sort = _format_selector(quality)
     downloaded_bytes = {"total": 0}
     hook_error: dict[str, Exception] = {}
@@ -748,6 +787,12 @@ def ytdlp_download(
             if quality == "mp3" else []
         ),
     })
+    if http_headers:
+        merged = {"User-Agent": BROWSER_UA}
+        merged.update(http_headers)
+        opts["http_headers"] = merged
+    if impersonate or platform in ("فيميو", "ديلي موشن"):
+        opts.update(_impersonate_option())
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=False)

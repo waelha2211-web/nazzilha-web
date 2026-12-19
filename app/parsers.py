@@ -1,8 +1,9 @@
-"""محلّلات إنستغرام وThreads وسناب شات ولايكي — الثلاثة الأولى منقولة من
-محلّلات أندرويد في ~/workspace/nazzilha-app
+"""محلّلات إنستغرام وThreads وسناب شات ولايكي وكواي وفيميو وديلي موشن —
+الثلاثة الأولى منقولة من محلّلات أندرويد في ~/workspace/nazzilha-app
 (InstagramParser/ThreadsParser/SnapchatParser) بنفس التصنيف وقوائم مضيفات
-CDN المسموحة، ولايكي على النمط نفسه (og:video من صفحة جوال). دوال نصية
-صرفة قابلة للاختبار.
+CDN المسموحة، والبقية على النمط نفسه (صفحة جوال/إعدادات مشغّل/بيانات
+وصفية) لأن yt-dlp لا يملك مستخرج كواي، وفيميو وديلي موشن يحجبانه دون
+تسجيل دخول أو بصمة متصفح. دوال نصية صرفة قابلة للاختبار.
 """
 from __future__ import annotations
 
@@ -368,6 +369,474 @@ def parse_likee_onelink_target(html: str | None) -> str | None:
     if m:
         return f"https://likee.video/v/{m.group(1)}"
     return None
+
+
+# --------------------------------------------------------------- Kwai
+
+# مضيفات صفحات كواي بعينها (لا *.kwai.com مفتوحاً): الصفحة الرئيسية
+# والجوال والروابط القصيرة. المثبت حياً 2026-12-19 هو
+# kwai.com/@user/video/<id>؛ البقية تُتتبَّع بإعادة توجيه داخل هذه
+# المضيفات فقط ثم تُحلَّل الصفحة النهائية.
+_KWAI_PAGE_HOSTS = (
+    "kwai.com", "www.kwai.com", "m.kwai.com", "k.kwai.com",
+    "kw.ai", "s.kw.ai", "kwai-video.com", "www.kwai-video.com",
+)
+_KWAI_SHORT_HOSTS = ("k.kwai.com", "s.kw.ai", "kwai-video.com",
+                     "www.kwai-video.com")
+_KWAI_ID_RE = re.compile(r"^\d{5,25}$")
+_KWAI_CODE_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
+
+
+def is_kwai_host(host: str | None) -> bool:
+    return (host or "").lower() in _KWAI_PAGE_HOSTS
+
+
+def kwai_video_id(url: str) -> str | None:
+    """معرّف الفيديو من /@user/video/<id> أو /video/<id> أو /photo/<id>."""
+    if not is_kwai_host(_host(url)):
+        return None
+    parts = _path_parts(url)
+    if (len(parts) == 3 and parts[0].startswith("@") and len(parts[0]) > 1
+            and parts[1] == "video" and _KWAI_ID_RE.match(parts[2])):
+        return parts[2]
+    if len(parts) == 2 and parts[0] in ("video", "photo") \
+            and _KWAI_ID_RE.match(parts[1]):
+        return parts[1]
+    return None
+
+
+def kwai_username(url: str) -> str | None:
+    if not is_kwai_host(_host(url)):
+        return None
+    parts = _path_parts(url)
+    if len(parts) == 3 and parts[0].startswith("@") and parts[1] == "video":
+        return _safe(parts[0][1:], r"[^A-Za-z0-9_.-]")
+    return None
+
+
+def is_kwai_url(url: str) -> bool:
+    """رابط فيديو كواي أو رابط قصير قد يحوّل إليه (لا حساب/خلاصة/بث)."""
+    if urlparse(url).scheme != "https" or not is_kwai_host(_host(url)):
+        return False
+    if kwai_video_id(url) is not None:
+        return True
+    host = _host(url)
+    parts = _path_parts(url)
+    if host in _KWAI_SHORT_HOSTS:
+        return (len(parts) == 2 and parts[0] == "p"
+                and bool(_KWAI_CODE_RE.match(parts[1])))
+    if host == "kw.ai":
+        return len(parts) == 1 and bool(_KWAI_CODE_RE.match(parts[0]))
+    return False
+
+
+def kwai_canonical_url(url: str) -> str | None:
+    """رابط الصفحة بلا query تتبّع، على مضيف كواي نفسه."""
+    if not is_kwai_url(url):
+        return None
+    parsed = urlparse(url)
+    return f"https://{parsed.hostname}{parsed.path}"
+
+
+def is_allowed_kwai_media(url: str) -> bool:
+    """فقط https MP4 على kwai.net أو نطاق فرعي منه (CDN كواي المثبت)."""
+    parsed = urlparse(url)
+    if parsed.scheme != "https":
+        return False
+    host = (parsed.hostname or "").lower()
+    if host != "kwai.net" and not host.endswith(".kwai.net"):
+        return False
+    return (parsed.path or "").lower().endswith(".mp4")
+
+
+def is_allowed_kwai_thumbnail(url: str) -> bool:
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    return parsed.scheme == "https" and (
+        host == "kwai.net" or host.endswith(".kwai.net")
+        or host == "kwai.com" or host.endswith(".kwai.com")
+    )
+
+
+_KWAI_MP4_RE = re.compile(
+    r"https://[A-Za-z0-9.-]*kwai\.net/[^\s\"'<>\\]+?\.mp4"
+    r"(?:\?[^\s\"'<>\\]*)?",
+    re.IGNORECASE,
+)
+
+
+def parse_kwai_video(html: str | None) -> Candidate | None:
+    """MP4 المضمّن في صفحة كواي (لا og:video عادة؛ الرابط داخل JSON الصفحة).
+
+    أول MP4 صالح على CDN كواي هو الفيديو (في العينة المثبتة تكرر الرابط
+    نفسه مرتين ولم يوجد غيره). og:video إن وُجد وصالح يسبق.
+    """
+    if not html:
+        return None
+    for prop in ("og:video:secure_url", "og:video:url", "og:video"):
+        raw = parse_og_tag(html, prop)
+        if raw and is_allowed_kwai_media(unescape_json(raw)):
+            width = parse_og_tag(html, "og:video:width") or ""
+            height = parse_og_tag(html, "og:video:height") or ""
+            return Candidate(
+                unescape_json(raw),
+                int(width) if width.isdigit() else 0,
+                int(height) if height.isdigit() else 0,
+            )
+    text = html_lib.unescape(html).replace("\\/", "/")
+    for m in _KWAI_MP4_RE.finditer(text):
+        url = m.group(0).rstrip(").,;")
+        if is_allowed_kwai_media(url):
+            return Candidate(url)
+    return None
+
+
+def parse_kwai_thumbnail(html: str | None) -> str | None:
+    raw = parse_og_tag(html, "og:image") if html else None
+    if raw and is_allowed_kwai_thumbnail(raw):
+        return raw
+    return None
+
+
+# --------------------------------------------------------------- Vimeo
+
+_VIMEO_ID_RE = re.compile(r"^\d{5,15}$")
+_VIMEO_HASH_RE = re.compile(r"^[A-Za-z0-9]{6,32}$")
+
+
+def is_vimeo_host(host: str | None) -> bool:
+    h = (host or "").lower()
+    return h == "vimeo.com" or h.endswith(".vimeo.com")
+
+
+def vimeo_video_id(url: str) -> str | None:
+    """معرّف فيميو من /<id>[/<hash>] أو player/video/<id> أو قناة/مجموعة."""
+    if not is_vimeo_host(_host(url)):
+        return None
+    parts = _path_parts(url)
+    if not parts:
+        return None
+    if _host(url) == "player.vimeo.com":
+        if len(parts) >= 2 and parts[0] == "video" \
+                and _VIMEO_ID_RE.match(parts[1]):
+            return parts[1]
+        return None
+    if _VIMEO_ID_RE.match(parts[0]):
+        return parts[0]
+    # /channels/<name>/<id> ، /groups/<name>/videos/<id> ،
+    # /album/<id>/video/<id> ، /video/<id>
+    if parts[-1] and _VIMEO_ID_RE.match(parts[-1]) and len(parts) >= 2 \
+            and parts[0] in ("channels", "groups", "album", "video",
+                             "showcase"):
+        return parts[-1]
+    return None
+
+
+def vimeo_hash(url: str) -> str | None:
+    """بصمة الرابط غير المدرج: /<id>/<hash> أو ?h=<hash>."""
+    if not is_vimeo_host(_host(url)):
+        return None
+    parsed = urlparse(url)
+    parts = _path_parts(url)
+    if len(parts) >= 2 and _VIMEO_ID_RE.match(parts[0]) \
+            and _VIMEO_HASH_RE.match(parts[1]):
+        return parts[1]
+    for pair in (parsed.query or "").split("&"):
+        if pair.startswith("h=") and _VIMEO_HASH_RE.match(pair[2:]):
+            return pair[2:]
+    return None
+
+
+def is_vimeo_url(url: str) -> bool:
+    return (urlparse(url).scheme == "https"
+            and vimeo_video_id(url) is not None)
+
+
+def _vimeo_media_host(host: str) -> bool:
+    return (
+        host == "vimeocdn.com" or host.endswith(".vimeocdn.com")
+        or host == "akamaized.net" or host.endswith(".akamaized.net")
+        or host == "vimeo.com" or host.endswith(".vimeo.com")
+    )
+
+
+def is_allowed_vimeo_media(url: str) -> bool:
+    """MP4 تقدمي من CDN فيميو المعروف فقط."""
+    parsed = urlparse(url)
+    return (
+        parsed.scheme == "https"
+        and _vimeo_media_host((parsed.hostname or "").lower())
+        and (parsed.path or "").lower().endswith(".mp4")
+    )
+
+
+def is_allowed_vimeo_hls(url: str) -> bool:
+    parsed = urlparse(url)
+    return (
+        parsed.scheme == "https"
+        and _vimeo_media_host((parsed.hostname or "").lower())
+        and ".m3u8" in (parsed.path or "").lower()
+    )
+
+
+def is_allowed_vimeo_thumbnail(url: str) -> bool:
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    return parsed.scheme == "https" and (
+        host == "vimeocdn.com" or host.endswith(".vimeocdn.com")
+    )
+
+
+def _classify_block_text(text: str) -> str | None:
+    """تصنيف نص حجب من المنصة: password/private/domain/geo أو None."""
+    t = (text or "").lower()
+    if "password" in t:
+        return "password"
+    if any(k in t for k in ("domain", "embed", "not allowed on this site")):
+        return "domain"
+    if any(k in t for k in ("geo", "country", "region")):
+        return "geo"
+    if any(k in t for k in ("private", "not public", "permission")):
+        return "private"
+    return None
+
+
+def parse_vimeo_config(config: object) -> dict:
+    """تحليل إعدادات مشغّل فيميو (player.../config) دون اختراع بيانات.
+
+    يعيد: title/duration/thumbnail/progressive (مرشحو MP4 بأبعادهم)/
+    hls_url/error_kind (password|private|domain|geo|None).
+    """
+    out: dict = {
+        "title": None, "duration": None, "thumbnail": None,
+        "progressive": [], "hls_url": None, "error_kind": None,
+    }
+    if not isinstance(config, dict):
+        return out
+    video = config.get("video") if isinstance(config.get("video"), dict) else {}
+    request = config.get("request") \
+        if isinstance(config.get("request"), dict) else {}
+    files = request.get("files") \
+        if isinstance(request.get("files"), dict) else {}
+
+    title = video.get("title")
+    if isinstance(title, str) and title.strip():
+        out["title"] = title.strip()
+    duration = video.get("duration")
+    if isinstance(duration, (int, float)) and duration > 0:
+        out["duration"] = float(duration)
+    thumbs = video.get("thumbs")
+    if isinstance(thumbs, dict):
+        best_key, best_url = -1, None
+        for key, value in thumbs.items():
+            if not isinstance(value, str) \
+                    or not is_allowed_vimeo_thumbnail(value):
+                continue
+            try:
+                size = int(str(key).split("x")[0])
+            except ValueError:
+                size = 0
+            if size <= 1280 and size > best_key:
+                best_key, best_url = size, value
+        out["thumbnail"] = best_url
+    if out["thumbnail"] is None:
+        thumb_url = video.get("thumbnail_url")
+        if isinstance(thumb_url, str) \
+                and is_allowed_vimeo_thumbnail(thumb_url):
+            out["thumbnail"] = thumb_url
+
+    progressive = files.get("progressive")
+    if isinstance(progressive, list):
+        for entry in progressive:
+            if not isinstance(entry, dict):
+                continue
+            url = entry.get("url")
+            if not isinstance(url, str) or not is_allowed_vimeo_media(url):
+                continue
+            width = entry.get("width")
+            height = entry.get("height")
+            out["progressive"].append(Candidate(
+                url,
+                int(width) if isinstance(width, (int, float)) else 0,
+                int(height) if isinstance(height, (int, float)) else 0,
+            ))
+    hls = files.get("hls")
+    if isinstance(hls, dict):
+        cdns = hls.get("cdns")
+        urls: list[str] = []
+        if isinstance(cdns, dict):
+            default = hls.get("default_cdn")
+            ordered = [cdns.get(default)] if isinstance(default, str) else []
+            ordered += [v for k, v in cdns.items() if k != default]
+            for cdn in ordered:
+                if isinstance(cdn, dict) and isinstance(cdn.get("url"), str):
+                    urls.append(cdn["url"])
+        if isinstance(hls.get("url"), str):
+            urls.append(hls["url"])
+        for url in urls:
+            if is_allowed_vimeo_hls(url):
+                out["hls_url"] = url
+                break
+
+    if not out["progressive"] and not out["hls_url"]:
+        # لا ملفات: صنّف السبب من حقول الحجب الصريحة فقط، لا من العنوان
+        privacy = video.get("privacy") \
+            if isinstance(video.get("privacy"), dict) else {}
+        texts = [
+            str(config.get("error") or ""),
+            str(config.get("message") or ""),
+            str(privacy.get("view") or ""),
+            str(privacy.get("embed") or ""),
+        ]
+        for text in texts:
+            kind = _classify_block_text(text)
+            if kind:
+                out["error_kind"] = kind
+                break
+            if text.strip().lower() in ("disable", "nobody", "users"):
+                out["error_kind"] = "private"
+                break
+    return out
+
+
+# --------------------------------------------------------------- Dailymotion
+
+_DM_ID_RE = re.compile(r"^[A-Za-z0-9]{4,16}$")
+
+
+def is_dailymotion_host(host: str | None) -> bool:
+    h = (host or "").lower()
+    return (
+        h == "dailymotion.com" or h.endswith(".dailymotion.com")
+        or h == "dai.ly"
+    )
+
+
+def dailymotion_video_id(url: str) -> str | None:
+    """معرّف ديلي موشن من /video/<id>[_slug] أو dai.ly/<id> أو مشغّل."""
+    if not is_dailymotion_host(_host(url)):
+        return None
+    parsed = urlparse(url)
+    if _host(url) == "dai.ly":
+        parts = _path_parts(url)
+        if len(parts) == 1 and _DM_ID_RE.match(parts[0]):
+            return parts[0]
+        return None
+    parts = _path_parts(url)
+    for i in range(len(parts) - 1):
+        if parts[i] == "video":
+            candidate = parts[i + 1].split("_")[0]
+            if _DM_ID_RE.match(candidate):
+                return candidate
+    # geo.dailymotion.com/player.html?video=<id> وأشكال /player/<x>.html
+    if parts and parts[-1].endswith(".html"):
+        for pair in (parsed.query or "").split("&"):
+            if pair.startswith("video="):
+                candidate = pair[len("video="):].split("_")[0]
+                if _DM_ID_RE.match(candidate):
+                    return candidate
+    return None
+
+
+def is_dailymotion_playlist_url(url: str) -> bool:
+    if not is_dailymotion_host(_host(url)):
+        return False
+    parts = _path_parts(url)
+    return bool(parts) and parts[0] == "playlist"
+
+
+def is_dailymotion_url(url: str) -> bool:
+    return (urlparse(url).scheme == "https"
+            and dailymotion_video_id(url) is not None)
+
+
+def is_allowed_dailymotion_hls(url: str) -> bool:
+    """قائمة HLS رئيسية من CDN ديلي موشن المعروف فقط."""
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    return (
+        parsed.scheme == "https"
+        and (host == "dmcdn.net" or host.endswith(".dmcdn.net")
+             or host == "dailymotion.com"
+             or host.endswith(".dailymotion.com"))
+        and ".m3u8" in (parsed.path or "").lower()
+    )
+
+
+def is_allowed_dailymotion_thumbnail(url: str) -> bool:
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    return parsed.scheme == "https" and (
+        host == "dmcdn.net" or host.endswith(".dmcdn.net")
+        or host == "dailymotion.com" or host.endswith(".dailymotion.com")
+    )
+
+
+def parse_dailymotion_metadata(meta: object) -> dict:
+    """تحليل بيانات ديلي موشن الوصفية (/player/metadata/video/<id>).
+
+    يعيد: title/duration/thumbnail/master_url/error_kind. لا أرقام
+    مخترعة: الغائب يبقى None.
+    """
+    out: dict = {
+        "title": None, "duration": None, "thumbnail": None,
+        "master_url": None, "error_kind": None,
+    }
+    if not isinstance(meta, dict):
+        return out
+    title = meta.get("title")
+    if isinstance(title, str) and title.strip():
+        out["title"] = title.strip()
+    duration = meta.get("duration")
+    if isinstance(duration, (int, float)) and duration > 0:
+        out["duration"] = float(duration)
+    for key in ("thumbnail_720_url", "thumbnail_480_url",
+                "thumbnail_1080_url", "thumbnail_240_url",
+                "thumbnail_url"):
+        value = meta.get(key)
+        if isinstance(value, str) and is_allowed_dailymotion_thumbnail(value):
+            out["thumbnail"] = value
+            break
+    if out["thumbnail"] is None:
+        thumbs = meta.get("thumbnails")
+        if isinstance(thumbs, dict):
+            for key in ("720", "480", "1080", "240"):
+                value = thumbs.get(key)
+                if isinstance(value, str) \
+                        and is_allowed_dailymotion_thumbnail(value):
+                    out["thumbnail"] = value
+                    break
+
+    qualities = meta.get("qualities")
+    if isinstance(qualities, dict):
+        auto = qualities.get("auto")
+        entries = auto if isinstance(auto, list) else []
+        for entry in entries:
+            if isinstance(entry, dict) and isinstance(entry.get("url"), str) \
+                    and is_allowed_dailymotion_hls(entry["url"]):
+                out["master_url"] = entry["url"]
+                break
+
+    error = meta.get("error")
+    texts: list[str] = []
+    if isinstance(error, dict):
+        texts += [str(error.get(k) or "")
+                  for k in ("code", "title", "message", "type")]
+    elif isinstance(error, str):
+        texts.append(error)
+    for key, value in meta.items():
+        lowered = str(key).lower()
+        if value and any(k in lowered for k in
+                         ("password", "private", "geo", "blocked")):
+            texts.append(lowered)
+    for text in texts:
+        kind = _classify_block_text(text)
+        if kind:
+            out["error_kind"] = kind
+            break
+    if out["error_kind"] is None and texts and any(t.strip() for t in texts):
+        out["error_kind"] = "blocked"
+    return out
 
 
 # ------------------------------------------------- page parsing (shared)

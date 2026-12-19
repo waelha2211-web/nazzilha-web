@@ -1,5 +1,6 @@
 fastapi==0.168.3
 uvicorn[standard]==0.58.0
 yt-dlp==2026.12.12
+curl-cffi==0.17.1
 imageio-ffmpeg==0.8.2
 Pillow>=10.4,<13

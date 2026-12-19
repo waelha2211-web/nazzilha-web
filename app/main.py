@@ -214,6 +214,7 @@ def _native_download(job: Job, resolved: native.Resolved, deadline: float) -> tu
     """تنزيل ملف CDN مباشر + MP3/معالجة علامة سناب أو لايكي. يعيد (ملف، اسم، ملاحظة)."""
     assert job.dir_path is not None
     cand = resolved.candidate
+    assert cand is not None
     if cand.width and cand.height:
         _set_progress(job, 2, f"لقيت الفيديو ({cand.width}×{cand.height}). جارٍ التحميل…")
     else:
@@ -240,6 +241,76 @@ def _native_download(job: Job, resolved: native.Resolved, deadline: float) -> tu
     output, note = _process_watermark(
         job, resolved.platform, raw, deadline, resolved.username)
     return output, clean_filename(resolved.stem, "mp4"), note
+
+
+def _hls_download(
+    job: Job, resolved: native.Resolved, deadline: float,
+) -> tuple[Path, str, str]:
+    """تنزيل قائمة HLS رئيسية (فيميو/ديلي موشن) عبر yt-dlp بترويسات المشغّل.
+
+    درجات الجودة تختار متغير HLS المناسب، وMP3 من الصوت. فشل 403 من
+    CDN (حجب مركز بيانات) يُقال صراحة باسم المنصة، لا فشلاً صامتاً.
+    """
+    assert job.dir_path is not None and resolved.hls_url is not None
+    if resolved.duration and resolved.duration > SETTINGS.max_duration_seconds:
+        raise UserError(
+            f"مدة الفيديو أطول من الحد المسموح "
+            f"({SETTINGS.max_duration_seconds // 60} دقيقة)."
+        )
+    _set_progress(job, 2, "لقيت الفيديو. جارٍ التحميل…")
+    try:
+        output, _title = engine.ytdlp_download(
+            resolved.hls_url, job.quality, job.dir_path,
+            lambda p, m: _set_progress(job, p, m),
+            job.cancel_event.is_set, deadline,
+            http_headers=resolved.http_headers,
+            impersonate=True, platform=resolved.platform,
+        )
+    except (CanceledError, DefinitiveError):
+        raise
+    except UserError as exc:
+        if "403" in exc.message:
+            raise UserError(
+                f"{resolved.platform} أعطى بيانات الفيديو لكن خادم "
+                "ملفاته رفض التحميل من خادمنا (HTTP 403)؛ المنصة تحجب "
+                "خوادم مراكز البيانات غالباً. جرّب مرة أخرى بعد قليل."
+            ) from None
+        raise
+    _, _, duration = engine.probe_media(output)
+    if duration and duration > SETTINGS.max_duration_seconds:
+        raise UserError(
+            f"مدة الفيديو أطول من الحد المسموح "
+            f"({SETTINGS.max_duration_seconds // 60} دقيقة)."
+        )
+    return output, clean_filename(
+        resolved.stem, output.suffix.lstrip(".") or "mp4"), ""
+
+
+def _fallback_ytdlp(
+    job: Job, url: str, deadline: float, error_message: str, stem: str,
+) -> tuple[Path, str, str]:
+    """محاولة yt-dlp على الرابط الأصلي بعد فشل أصلي غير حاسم.
+
+    عند فشلها أيضاً تُعرض رسالة المنصة الصريحة (تسمي السبب الحقيقي
+    من المسار الأصلي) لا خطأ yt-dlp الخام.
+    """
+    assert job.dir_path is not None
+    _set_progress(job, 2, "عم جرّب طريقة تانية…")
+    for child in job.dir_path.iterdir():
+        if child.is_file():
+            child.unlink(missing_ok=True)
+    try:
+        output, title = engine.ytdlp_download(
+            url, job.quality, job.dir_path,
+            lambda p, m: _set_progress(job, p, m),
+            job.cancel_event.is_set, deadline,
+        )
+    except (CanceledError, DefinitiveError):
+        raise
+    except UserError:
+        raise UserError(error_message) from None
+    return output, clean_filename(
+        title or stem, output.suffix.lstrip(".") or "mp4"), ""
 
 
 def _run_job(job: Job) -> None:
@@ -384,6 +455,71 @@ def _run_job(job: Job) -> None:
                     title or f"Likee-{parsers.likee_video_id(url) or 'video'}",
                     output.suffix.lstrip(".") or "mp4",
                 )
+        elif parsers.is_kwai_url(url):
+            try:
+                resolved = native.resolve_kwai(url, job.cancel_event.is_set)
+                output, filename, note = _native_download(job, resolved, deadline)
+            except (CanceledError, DefinitiveError):
+                raise
+            except UserError as exc:
+                # فشل جلب/تنزيل غير حاسم: yt-dlp بلا مستخرج كواي، لكن
+                # مستخرجه العام قد يلتقط MP4 الصفحة؛ وإلا رسالة كواي
+                # الصريحة نفسها.
+                output, filename, note = _fallback_ytdlp(
+                    job, url, deadline, exc.message,
+                    f"Kwai-{parsers.kwai_video_id(url) or 'video'}",
+                )
+        elif parsers.is_kwai_host(_hostname(url)):
+            raise DefinitiveError(
+                "روابط كواي المدعومة هي روابط الفيديو العامة "
+                "(مثل kwai.com/@user/video/…)، لا الحسابات أو الخلاصات "
+                "أو البث المباشر."
+            )
+        elif parsers.is_vimeo_url(url):
+            try:
+                resolved = native.resolve_vimeo(
+                    url, quality, job.cancel_event.is_set)
+                if resolved.hls_url:
+                    output, filename, note = _hls_download(
+                        job, resolved, deadline)
+                else:
+                    output, filename, note = _native_download(
+                        job, resolved, deadline)
+            except (CanceledError, DefinitiveError):
+                raise
+            except UserError as exc:
+                output, filename, note = _fallback_ytdlp(
+                    job, url, deadline, exc.message,
+                    f"Vimeo-{parsers.vimeo_video_id(url) or 'video'}",
+                )
+        elif parsers.is_vimeo_host(_hostname(url)):
+            raise DefinitiveError(
+                "روابط فيميو المدعومة هي روابط الفيديو العامة "
+                "(مثل vimeo.com/123456789)، لا صفحات الحسابات أو القنوات."
+            )
+        elif parsers.is_dailymotion_playlist_url(url):
+            raise DefinitiveError(
+                "هذا رابط قائمة تشغيل ديلي موشن؛ «نزّلها» تنزّل فيديو "
+                "واحداً كل مرة. الصق رابط الفيديو نفسه داخل القائمة."
+            )
+        elif parsers.is_dailymotion_url(url):
+            try:
+                resolved = native.resolve_dailymotion(
+                    url, job.cancel_event.is_set)
+                output, filename, note = _hls_download(job, resolved, deadline)
+            except (CanceledError, DefinitiveError):
+                raise
+            except UserError as exc:
+                output, filename, note = _fallback_ytdlp(
+                    job, url, deadline, exc.message,
+                    f"Dailymotion-{parsers.dailymotion_video_id(url) or 'video'}",
+                )
+        elif parsers.is_dailymotion_host(_hostname(url)):
+            raise DefinitiveError(
+                "روابط ديلي موشن المدعومة هي روابط الفيديو العامة "
+                "(مثل dailymotion.com/video/… أو dai.ly/…)، لا صفحات "
+                "الحسابات أو القنوات."
+            )
         elif parsers.is_likee_page_host(_hostname(url)):
             raise DefinitiveError(
                 "روابط لايكي المدعومة هي روابط الفيديو العامة "
@@ -484,6 +620,26 @@ def _preview_sync(url: str) -> dict:
         return native.native_preview(url)
     if parsers.is_likee_url(url):
         return native.native_preview(url)
+    if parsers.is_kwai_url(url) or parsers.is_vimeo_url(url) \
+            or parsers.is_dailymotion_url(url):
+        return native.native_preview(url)
+    if parsers.is_kwai_host(_hostname(url)):
+        raise DefinitiveError(
+            "روابط كواي المدعومة هي روابط الفيديو العامة، لا الحسابات "
+            "أو الخلاصات أو البث المباشر."
+        )
+    if parsers.is_vimeo_host(_hostname(url)):
+        raise DefinitiveError(
+            "روابط فيميو المدعومة هي روابط الفيديو العامة."
+        )
+    if parsers.is_dailymotion_playlist_url(url):
+        raise DefinitiveError(
+            "هذا رابط قائمة تشغيل ديلي موشن؛ الصق رابط فيديو واحد."
+        )
+    if parsers.is_dailymotion_host(_hostname(url)):
+        raise DefinitiveError(
+            "روابط ديلي موشن المدعومة هي روابط الفيديو العامة."
+        )
     if parsers.is_likee_page_host(_hostname(url)):
         raise DefinitiveError(
             "روابط لايكي المدعومة هي روابط الفيديو العامة "
