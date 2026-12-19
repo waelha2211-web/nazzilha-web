@@ -74,6 +74,7 @@ class Job:
     progress: float = 0.0
     message: str = "في قائمة الانتظار…"
     filename: str | None = None
+    size: int | None = None
     error: str | None = None
     file_path: Path | None = None
     dir_path: Path | None = None
@@ -338,6 +339,7 @@ def _run_job(job: Job) -> None:
                 child.unlink(missing_ok=True)
         job.file_path = output
         job.filename = filename
+        job.size = output.stat().st_size
         job.progress = 100.0
         _finish(job, "done", note or "تم التحميل، الملف جاهز للتنزيل.")
         log.info("job %s done", job.id[:8])
@@ -445,6 +447,7 @@ async def job_status(job_id: str):
         "progress": round(job.progress),
         "message": job.message,
         "filename": job.filename,
+        "size": job.size,
         "error": job.error,
     }
 

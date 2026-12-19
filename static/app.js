@@ -1,17 +1,20 @@
 "use strict";
 /* نزّلها — واجهة الويب. عقد API:
    POST /api/preview {url} | POST /api/jobs {url,quality} | GET /api/jobs/{id}
-   POST /api/jobs/{id}/cancel | GET /api/jobs/{id}/file */
+   POST /api/jobs/{id}/cancel | GET /api/jobs/{id}/file
+   السجل والإعدادات محلياً في localStorage على جهاز المستخدم فقط. */
 
 const $ = (id) => document.getElementById(id);
 const els = {
   url: $("url"), pasteBtn: $("pasteBtn"), platform: $("platform"),
   preview: $("preview"), thumb: $("previewThumb"), title: $("previewTitle"),
   duration: $("previewDuration"), size: $("previewSize"), previewNote: $("previewNote"),
-  downloadBtn: $("downloadBtn"), job: $("job"), track: $("progressTrack"),
-  bar: $("progressBar"), message: $("jobMessage"), percent: $("jobPercent"),
-  cancelBtn: $("cancelBtn"), fileBtn: $("fileBtn"), fileName: $("fileName"),
-  iosHint: $("iosHint"), error: $("error"), installBtn: $("installBtn"),
+  downloadBtn: $("downloadBtn"), queueBtn: $("queueBtn"),
+  queueCard: $("queueCard"), queueList: $("queueList"),
+  historyCard: $("historyCard"), historyList: $("historyList"),
+  clearHistoryBtn: $("clearHistoryBtn"),
+  shareAutoToggle: $("shareAutoToggle"), notifyBtn: $("notifyBtn"), notifyNote: $("notifyNote"),
+  error: $("error"), notice: $("notice"), installBtn: $("installBtn"),
 };
 
 const PLATFORMS = [
@@ -23,21 +26,27 @@ const PLATFORMS = [
   [/(^|\.)threads\.(net|com)$/, "ثريدز"],
   [/(^|\.)snapchat\.com$/, "سناب شات"],
 ];
+const QUALITY_LABELS = { best: "أفضل جودة", "1080": "1080", "720": "720", "360": "360", mp3: "MP3 صوت" };
+const LS = { quality: "nazzilha.quality", shareAuto: "nazzilha.shareAuto", history: "nazzilha.history.v1" };
 
-let previewSeq = 0;      // لتجاهل ردود معاينة قديمة
-let previewTimer = null;
-let currentJobId = null;
-let pollTimer = null;
-let autoDownloadTried = false;
-
-function extractUrl(text) {
-  if (!text) return "";
-  const m = String(text).match(/https?:\/\/[^\s<>"']+/i);
-  return m ? m[0].replace(/[)\].,،؛]+$/, "") : "";
+function lsGet(key, fallback) {
+  try { const v = localStorage.getItem(key); return v == null ? fallback : JSON.parse(v); }
+  catch { return fallback; }
 }
+function lsSet(key, value) {
+  try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* وضع خاص/ممتلئ: نتابع بلا حفظ */ }
+}
+
+function extractUrls(text) {
+  if (!text) return [];
+  const found = String(text).match(/https?:\/\/[^\s<>"']+/gi) || [];
+  const cleaned = found.map((u) => u.replace(/[)\].,،؛]+$/, ""));
+  return [...new Set(cleaned)];
+}
+function extractUrl(text) { return extractUrls(text)[0] || ""; }
 function validUrl(text) {
   try {
-    const u = new URL(extractUrl(text) || text.trim());
+    const u = new URL(extractUrl(text) || String(text || "").trim());
     return (u.protocol === "http:" || u.protocol === "https:") ? u : null;
   } catch { return null; }
 }
@@ -46,10 +55,8 @@ function platformName(u) {
   for (const [re, name] of PLATFORMS) if (re.test(host)) return name;
   return null;
 }
-function showError(msg) {
-  els.error.textContent = msg;
-  els.error.hidden = !msg;
-}
+function showError(msg) { els.error.textContent = msg || ""; els.error.hidden = !msg; }
+function showNotice(msg) { els.notice.textContent = msg || ""; els.notice.hidden = !msg; }
 function fmtDuration(v) {
   if (v == null || v === "") return "";
   if (typeof v === "string" && /[:دث]/.test(v)) return "المدة: " + v;
@@ -59,17 +66,22 @@ function fmtDuration(v) {
   const pad = (n) => String(n).padStart(2, "0");
   return "المدة: " + (h ? h + ":" + pad(m) + ":" + pad(sec) : m + ":" + pad(sec));
 }
-function fmtSize(v) {
+function fmtSize(v, approx) {
   if (v == null || v === "") return "";
   if (typeof v === "string" && /[a-zA-Z\u0600-\u06FF]/.test(v) && Number.isNaN(Number(v))) {
-    return "الحجم تقريباً: " + v;
+    return (approx ? "الحجم تقريباً: " : "الحجم: ") + v;
   }
   const bytes = Number(v);
   if (!Number.isFinite(bytes) || bytes <= 0) return "";
   const units = ["بايت", "كيلوبايت", "ميغابايت", "غيغابايت"];
   let n = bytes, i = 0;
   while (n >= 1024 && i < units.length - 1) { n /= 1024; i++; }
-  return "الحجم تقريباً: " + (i === 0 ? n : n.toFixed(1)) + " " + units[i];
+  return (approx ? "الحجم تقريباً: " : "الحجم: ") + (i === 0 ? n : n.toFixed(1)) + " " + units[i];
+}
+function fmtDate(ts) {
+  try {
+    return new Intl.DateTimeFormat("ar", { dateStyle: "medium", timeStyle: "short" }).format(new Date(ts));
+  } catch { return ""; }
 }
 
 async function apiJson(path, options) {
@@ -87,7 +99,29 @@ const postJson = (path, body) => apiJson(path, {
   body: JSON.stringify(body),
 });
 
+/* ---------- الجودة والإعدادات المحفوظة ---------- */
+function selectedQuality() {
+  return (document.querySelector('input[name="quality"]:checked') || {}).value || "best";
+}
+(function restoreSettings() {
+  const q = lsGet(LS.quality, "best");
+  const radio = document.querySelector('input[name="quality"][value="' + q + '"]');
+  if (radio) radio.checked = true;
+  els.shareAutoToggle.checked = lsGet(LS.shareAuto, true) !== false;
+})();
+document.querySelectorAll('input[name="quality"]').forEach((r) =>
+  r.addEventListener("change", () => lsSet(LS.quality, selectedQuality())));
+els.shareAutoToggle.addEventListener("change", () => {
+  lsSet(LS.shareAuto, els.shareAutoToggle.checked);
+  showNotice(els.shareAutoToggle.checked
+    ? "التحميل التلقائي عند المشاركة شغال."
+    : "التحميل التلقائي عند المشاركة مطفي؛ الرابط المشارَك بيجهز وبينتظر كبستك.");
+});
+
 /* ---------- المعاينة ---------- */
+let previewSeq = 0;
+let previewTimer = null;
+let lastPreview = null; // {url, platform, title, thumbnail, approx_size}
 function clearPreview() {
   els.preview.hidden = true;
   els.thumb.hidden = true; els.thumb.removeAttribute("src");
@@ -95,12 +129,16 @@ function clearPreview() {
   els.previewNote.hidden = true;
 }
 function onUrlChanged() {
-  const u = validUrl(els.url.value);
+  const urls = extractUrls(els.url.value);
+  const u = urls.length ? validUrl(urls[0]) : null;
   const name = u ? platformName(u) : null;
   els.platform.hidden = !u;
-  if (u) els.platform.textContent = name ? "المنصة: " + name : "رابط عام — منجرّب نزّله";
+  if (u) {
+    els.platform.textContent = (name ? "المنصة: " + name : "رابط عام — منجرّب نزّله")
+      + (urls.length > 1 ? " • " + urls.length + " روابط بالقائمة" : "");
+  }
   clearTimeout(previewTimer);
-  if (!u) { previewSeq++; clearPreview(); return; }
+  if (!u) { previewSeq++; clearPreview(); lastPreview = null; return; }
   previewTimer = setTimeout(() => loadPreview(u.href), 450);
 }
 async function loadPreview(url) {
@@ -110,19 +148,20 @@ async function loadPreview(url) {
   try {
     const d = await postJson("/api/preview", { url });
     if (seq !== previewSeq) return;
+    lastPreview = { url, platform: d.platform || null, title: d.title || null,
+                    thumbnail: d.thumbnail || null, approx_size: d.approx_size ?? null };
     els.previewNote.hidden = true;
-    const hasThumb = !!d.thumbnail, hasTitle = !!d.title;
-    const dur = fmtDuration(d.duration), siz = fmtSize(d.approx_size);
-    if (hasThumb) { els.thumb.src = d.thumbnail; els.thumb.hidden = false; }
+    const dur = fmtDuration(d.duration), siz = fmtSize(d.approx_size, true);
+    if (d.thumbnail) { els.thumb.src = d.thumbnail; els.thumb.hidden = false; }
     else els.thumb.hidden = true;
-    els.title.textContent = d.title || ""; els.title.hidden = !hasTitle;
+    els.title.textContent = d.title || ""; els.title.hidden = !d.title;
     els.duration.textContent = dur; els.duration.hidden = !dur;
     els.size.textContent = siz; els.size.hidden = !siz;
     if (d.platform) { els.platform.hidden = false; els.platform.textContent = "المنصة: " + d.platform; }
-    els.preview.hidden = !(hasThumb || hasTitle || dur || siz);
+    els.preview.hidden = !(d.thumbnail || d.title || dur || siz);
   } catch (e) {
     if (seq !== previewSeq) return;
-    /* فشل المعاينة لا يمنع التحميل */
+    lastPreview = null;
     clearPreview();
     els.previewNote.hidden = false;
     els.previewNote.textContent = "ما قدرنا نجيب معاينة (" + e.message + ") — فيك تكمل التحميل عادي.";
@@ -130,127 +169,403 @@ async function loadPreview(url) {
 }
 els.thumb.addEventListener("error", () => { els.thumb.hidden = true; });
 els.url.addEventListener("input", onUrlChanged);
-els.url.addEventListener("paste", () => setTimeout(() => {
-  const found = extractUrl(els.url.value);
-  if (found && found !== els.url.value.trim()) els.url.value = found;
-  onUrlChanged();
-}, 0));
 
-els.pasteBtn.addEventListener("click", async () => {
-  showError("");
+/* ---------- اللصق: يدوي وتلقائي عند عودة التركيز ---------- */
+let lastFilledByApp = ""; // آخر رابط ملأه التطبيق نفسه (لصق/مشاركة/سجل)
+function fillUrl(url, note) {
+  els.url.value = url;
+  lastFilledByApp = url;
+  onUrlChanged();
+  if (note) showNotice(note);
+}
+async function pasteFromClipboard(manual) {
   try {
     if (!navigator.clipboard || !navigator.clipboard.readText) throw new Error("unsupported");
     const text = await navigator.clipboard.readText();
-    const found = extractUrl(text);
-    if (!found) { showError("ما لقينا رابط بالحافظة — انسخ رابط الفيديو أولاً."); return; }
-    els.url.value = found;
-    onUrlChanged();
-  } catch {
-    els.url.focus();
-    showError("المتصفح ما سمح باللصق التلقائي — الصق الرابط يدوياً بالحقل.");
-  }
-});
-
-/* ---------- التحميل والتقدم ---------- */
-function setProgress(pct, message) {
-  const p = Math.max(0, Math.min(100, Math.round(Number(pct) || 0)));
-  els.bar.style.width = p + "%";
-  els.track.setAttribute("aria-valuenow", String(p));
-  els.percent.textContent = p + "٪";
-  if (message) els.message.textContent = message;
-}
-function stopPolling() { clearTimeout(pollTimer); pollTimer = null; }
-function finishJobUi() {
-  els.downloadBtn.disabled = false;
-  els.cancelBtn.hidden = true;
-}
-
-async function pollJob(id) {
-  let d;
-  try {
-    d = await apiJson("/api/jobs/" + encodeURIComponent(id));
-  } catch (e) {
-    /* انقطاع عابر: نعيد المحاولة بدل إعلان الفشل فوراً */
-    pollTimer = setTimeout(() => pollJob(id), 2000);
-    els.message.textContent = "الاتصال متقطع، عم نعيد المحاولة…";
-    return;
-  }
-  if (id !== currentJobId) return;
-  const status = d.status || "running";
-  const fallback = {
-    queued: "بالانتظار، دورك قريب…",
-    running: "عم ينزّل الفيديو…",
-    done: "جهز! اضغط زر التنزيل 👇",
-    error: "ما زبط التحميل.",
-    canceled: "أُلغي التحميل.",
-  }[status] || "عم يشتغل…";
-
-  if (status === "done") {
-    stopPolling();
-    setProgress(100, d.message || fallback);
-    const fileUrl = "/api/jobs/" + encodeURIComponent(id) + "/file";
-    els.fileBtn.href = fileUrl;
-    if (d.filename) els.fileBtn.setAttribute("download", d.filename);
-    els.fileBtn.hidden = false;
-    els.fileName.hidden = !d.filename;
-    if (d.filename) els.fileName.textContent = d.filename;
-    els.iosHint.hidden = !/iPhone|iPad|iPod/i.test(navigator.userAgent);
-    finishJobUi();
-    if (!autoDownloadTried) {
-      autoDownloadTried = true;
-      /* محاولة تنزيل تلقائي مرة واحدة؛ سفاري قد يحجبها فيبقى الزر واضحاً */
-      setTimeout(() => { try { els.fileBtn.click(); } catch { /* الزر اليدوي موجود */ } }, 350);
+    const found = extractUrls(text);
+    if (!found.length) {
+      if (manual) showError("ما لقينا رابط بالحافظة — انسخ رابط الفيديو أولاً.");
+      return false;
     }
+    fillUrl(found.join("\n"), manual ? "" : "لصقت الرابط من الحافظة. اختر الجودة واضغط «نزّلها الآن».");
+    return true;
+  } catch {
+    if (manual) {
+      els.url.focus();
+      showError("المتصفح ما سمح باللصق التلقائي — الصق الرابط يدوياً بالحقل.");
+    }
+    return false;
+  }
+}
+els.pasteBtn.addEventListener("click", () => { showError(""); pasteFromClipboard(true); });
+
+let lastAutoPasted = "";
+async function autoPasteOnFocus() {
+  /* لا نطلب إذناً ولا نزعج: نقرأ فقط إن كان الإذن ممنوحاً أصلاً،
+     ولا ندهس كتابة المستخدم (الحقل فارغ أو يحمل ما ملأه التطبيق). */
+  const current = els.url.value.trim();
+  if (current && current !== lastFilledByApp) return;
+  try {
+    if (!navigator.clipboard || !navigator.clipboard.readText) return;
+    if (navigator.permissions && navigator.permissions.query) {
+      const perm = await navigator.permissions.query({ name: "clipboard-read" });
+      if (perm.state !== "granted") return;
+    } else return;
+    const text = await navigator.clipboard.readText();
+    const found = extractUrl(text);
+    if (!found || found === current || found === lastAutoPasted) return;
+    lastAutoPasted = found;
+    fillUrl(found, "لصقت الرابط من الحافظة. اختر الجودة واضغط «نزّلها الآن».");
+  } catch { /* سفاري وغيره: زر اللصق اليدوي موجود */ }
+}
+window.addEventListener("focus", autoPasteOnFocus);
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") autoPasteOnFocus();
+});
+
+/* ---------- السجل المحلي ---------- */
+function loadHistory() {
+  const h = lsGet(LS.history, []);
+  return Array.isArray(h) ? h : [];
+}
+function saveHistory(h) { lsSet(LS.history, h.slice(0, 20)); }
+function addHistory(entry) {
+  const h = loadHistory();
+  h.unshift(entry);
+  saveHistory(h);
+  renderHistory();
+}
+function renderHistory() {
+  const h = loadHistory();
+  els.historyCard.hidden = !h.length;
+  els.historyList.textContent = "";
+  h.forEach((item, idx) => {
+    const card = document.createElement("div");
+    card.className = "history-item";
+    if (item.thumbnail) {
+      const img = document.createElement("img");
+      img.src = item.thumbnail; img.alt = ""; img.loading = "lazy";
+      img.addEventListener("error", () => img.remove());
+      card.appendChild(img);
+    } else {
+      const ph = document.createElement("div");
+      ph.className = "thumb-placeholder";
+      ph.textContent = item.quality === "mp3" ? "♪" : "▶";
+      card.appendChild(ph);
+    }
+    const body = document.createElement("div");
+    body.className = "history-body";
+    const name = document.createElement("p");
+    name.className = "history-name"; name.dir = "auto";
+    name.textContent = item.filename || item.title || "فيديو";
+    const meta = document.createElement("p");
+    meta.className = "history-meta";
+    meta.textContent = [item.platform, QUALITY_LABELS[item.quality] || item.quality,
+      fmtSize(item.size, false).replace("الحجم: ", ""), fmtDate(item.at)]
+      .filter(Boolean).join(" • ");
+    body.append(name, meta);
+    const del = document.createElement("button");
+    del.type = "button"; del.className = "btn btn-ghost btn-small";
+    del.textContent = "حذف";
+    del.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const list = loadHistory(); list.splice(idx, 1); saveHistory(list); renderHistory();
+    });
+    card.append(body, del);
+    card.title = "إعادة ملء الرابط الأصلي";
+    card.addEventListener("click", () => {
+      if (item.url) {
+        fillUrl(item.url, "رجّعنا الرابط من السجل — اضغط «نزّلها الآن» لتحميله من جديد.");
+        window.scrollTo({ top: 0, behavior: "smooth" });
+      }
+    });
+    els.historyList.appendChild(card);
+  });
+}
+els.clearHistoryBtn.addEventListener("click", () => { saveHistory([]); renderHistory(); });
+
+/* ---------- إشعارات المتصفح (بإذن المستخدم فقط) ---------- */
+function refreshNotifyUi() {
+  if (!("Notification" in window)) {
+    els.notifyBtn.hidden = true;
+    els.notifyNote.hidden = false;
+    els.notifyNote.textContent = "المتصفح لا يدعم الإشعارات هنا.";
     return;
   }
-  if (status === "error" || status === "canceled") {
-    stopPolling();
-    setProgress(d.progress, d.message || fallback);
-    showError(d.error || fallback);
-    finishJobUi();
-    return;
+  if (Notification.permission === "granted") {
+    els.notifyBtn.textContent = "الإشعارات مفعّلة ✓";
+    els.notifyBtn.disabled = true;
+  } else if (Notification.permission === "denied") {
+    els.notifyBtn.hidden = true;
+    els.notifyNote.hidden = false;
+    els.notifyNote.textContent = "الإشعارات محجوبة من إعدادات المتصفح.";
   }
-  setProgress(d.progress, d.message || fallback);
-  pollTimer = setTimeout(() => pollJob(id), 1000);
+}
+els.notifyBtn.addEventListener("click", async () => {
+  if (!("Notification" in window)) return;
+  try { await Notification.requestPermission(); } catch { /* يبقى الزر */ }
+  refreshNotifyUi();
+});
+function notifyDone(filename) {
+  if (!("Notification" in window) || Notification.permission !== "granted") return;
+  if (document.visibilityState === "visible") return; // المستخدم شايف الصفحة أصلاً
+  try {
+    new Notification("نزّلها 🌙 جهز الفيديو", {
+      body: filename || "الملف جاهز للتنزيل",
+      icon: "icons/icon-192.png",
+      tag: "nazzilha-done",
+    });
+  } catch { /* بعض المتصفحات تشترط service worker */ }
 }
 
-els.downloadBtn.addEventListener("click", async () => {
-  showError("");
-  const u = validUrl(els.url.value);
-  if (!u) { showError("الصق رابط فيديو صحيح أولاً (يبدأ بـ https)."); els.url.focus(); return; }
-  const quality = (document.querySelector('input[name="quality"]:checked') || {}).value || "best";
-  els.downloadBtn.disabled = true;
-  els.job.hidden = false;
-  els.fileBtn.hidden = true; els.fileName.hidden = true; els.iosHint.hidden = true;
-  els.cancelBtn.hidden = false;
-  autoDownloadTried = false;
-  setProgress(0, "عم نبلّش…");
-  try {
-    const d = await postJson("/api/jobs", { url: u.href, quality });
-    if (!d.id) throw new Error("الخادم ما رجّع رقم مهمة، جرّب مرة تانية.");
-    currentJobId = String(d.id);
-    stopPolling();
-    pollJob(currentJobId);
-  } catch (e) {
-    showError(e.message);
-    els.job.hidden = true;
-    finishJobUi();
+/* ---------- قائمة الانتظار والتنفيذ بالتتابع ---------- */
+const queue = [];       // عناصر: {uid,url,quality,status,message,progress,jobId,filename,size,preview}
+let queueSeq = 0;
+let processing = false;
+
+function enqueueUrls(urls, quality) {
+  let added = 0;
+  for (const raw of urls) {
+    const u = validUrl(raw);
+    if (!u) continue;
+    const item = {
+      uid: ++queueSeq, url: u.href, quality,
+      status: "waiting", message: "بالانتظار…", progress: 0,
+      jobId: null, filename: null, size: null,
+      preview: (lastPreview && lastPreview.url === u.href) ? lastPreview : null,
+      autoTried: false,
+    };
+    queue.push(item);
+    added++;
+    if (!item.preview) fetchPreviewFor(item);
   }
+  renderQueue();
+  processQueue();
+  return added;
+}
+async function fetchPreviewFor(item) {
+  try {
+    const d = await postJson("/api/preview", { url: item.url });
+    item.preview = { platform: d.platform || null, title: d.title || null,
+                     thumbnail: d.thumbnail || null, approx_size: d.approx_size ?? null };
+    renderQueue();
+  } catch { /* المعاينة اختيارية */ }
+}
+
+function statusLabel(item) {
+  return {
+    waiting: "بالانتظار", running: "عم ينزّل", done: "جهز ✓",
+    error: "فشل", canceled: "أُلغي",
+  }[item.status] || item.status;
+}
+function renderQueue() {
+  els.queueCard.hidden = !queue.length;
+  els.queueList.textContent = "";
+  for (const item of queue) {
+    const row = document.createElement("div");
+    row.className = "queue-item";
+    const pv = item.preview || {};
+    if (pv.thumbnail) {
+      const img = document.createElement("img");
+      img.src = pv.thumbnail; img.alt = ""; img.loading = "lazy";
+      img.addEventListener("error", () => img.remove());
+      row.appendChild(img);
+    }
+    const body = document.createElement("div");
+    body.className = "queue-body";
+    const title = document.createElement("p");
+    title.className = "queue-title"; title.dir = "auto";
+    title.textContent = item.filename || pv.title || item.url;
+    const meta = document.createElement("p");
+    meta.className = "queue-meta";
+    const u = validUrl(item.url);
+    meta.textContent = [pv.platform || (u && platformName(u)) || "رابط عام",
+      QUALITY_LABELS[item.quality] || item.quality, statusLabel(item),
+      item.status === "running" ? Math.round(item.progress) + "٪" : "",
+      item.size ? fmtSize(item.size, false).replace("الحجم: ", "") : ""]
+      .filter(Boolean).join(" • ");
+    body.append(title, meta);
+    if (item.status === "running" || item.status === "waiting") {
+      const track = document.createElement("div");
+      track.className = "progress-track";
+      const bar = document.createElement("div");
+      bar.className = "progress-bar";
+      bar.style.width = Math.max(0, Math.min(100, item.progress || 0)) + "%";
+      track.appendChild(bar);
+      body.appendChild(track);
+    }
+    if (item.message && item.status !== "waiting") {
+      const msg = document.createElement("p");
+      msg.className = "queue-message";
+      msg.textContent = item.message;
+      body.appendChild(msg);
+    }
+    row.appendChild(body);
+
+    const actions = document.createElement("div");
+    actions.className = "queue-actions";
+    if (item.status === "done" && item.jobId) {
+      const a = document.createElement("a");
+      a.className = "btn btn-main btn-small";
+      a.href = "/api/jobs/" + encodeURIComponent(item.jobId) + "/file";
+      a.setAttribute("download", item.filename || "");
+      a.textContent = "تنزيل الملف ⬇";
+      a.id = "fileBtn-" + item.uid;
+      actions.appendChild(a);
+    }
+    if (item.status === "waiting") {
+      const rm = document.createElement("button");
+      rm.type = "button"; rm.className = "btn btn-ghost btn-small"; rm.textContent = "حذف";
+      rm.addEventListener("click", () => {
+        const i = queue.indexOf(item);
+        if (i >= 0) queue.splice(i, 1);
+        renderQueue();
+      });
+      actions.appendChild(rm);
+    }
+    if (item.status === "running") {
+      const cancel = document.createElement("button");
+      cancel.type = "button"; cancel.className = "btn btn-danger btn-small"; cancel.textContent = "إلغاء";
+      cancel.addEventListener("click", async () => {
+        cancel.disabled = true;
+        item.message = "عم نلغي…"; renderQueue();
+        if (item.jobId) {
+          try { await apiJson("/api/jobs/" + encodeURIComponent(item.jobId) + "/cancel", { method: "POST" }); }
+          catch (e) { item.message = e.message; renderQueue(); }
+        }
+      });
+      actions.appendChild(cancel);
+    }
+    if (["done", "error", "canceled"].includes(item.status)) {
+      const rm = document.createElement("button");
+      rm.type = "button"; rm.className = "btn btn-ghost btn-small"; rm.textContent = "إخفاء";
+      rm.addEventListener("click", () => {
+        const i = queue.indexOf(item);
+        if (i >= 0) queue.splice(i, 1);
+        renderQueue();
+      });
+      actions.appendChild(rm);
+    }
+    row.appendChild(actions);
+    els.queueList.appendChild(row);
+  }
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function runItem(item) {
+  item.status = "running";
+  item.message = "عم نبلّش…";
+  renderQueue();
+  let id;
+  try {
+    const d = await postJson("/api/jobs", { url: item.url, quality: item.quality });
+    if (!d.id) throw new Error("الخادم ما رجّع رقم مهمة، جرّب مرة تانية.");
+    id = String(d.id);
+    item.jobId = id;
+  } catch (e) {
+    item.status = "error"; item.message = e.message; renderQueue();
+    return;
+  }
+  for (;;) {
+    let d;
+    try {
+      d = await apiJson("/api/jobs/" + encodeURIComponent(id));
+    } catch {
+      item.message = "الاتصال متقطع، عم نعيد المحاولة…";
+      renderQueue();
+      await sleep(2000);
+      continue;
+    }
+    const status = d.status || "running";
+    item.progress = Number(d.progress) || 0;
+    if (status === "done") {
+      item.status = "done";
+      item.progress = 100;
+      item.filename = d.filename || null;
+      item.size = d.size ?? null;
+      item.message = d.message || "جهز! اضغط زر التنزيل 👇";
+      renderQueue();
+      const pv = item.preview || {};
+      addHistory({
+        url: item.url, filename: item.filename, title: pv.title || null,
+        thumbnail: pv.thumbnail || null,
+        platform: pv.platform || platformName(validUrl(item.url) || new URL(item.url)),
+        quality: item.quality, size: item.size, at: Date.now(),
+      });
+      notifyDone(item.filename);
+      if (!item.autoTried) {
+        item.autoTried = true;
+        /* محاولة تنزيل تلقائي مرة؛ سفاري قد يحجبها فيبقى الزر اليدوي واضحاً */
+        setTimeout(() => {
+          const btn = $("fileBtn-" + item.uid);
+          if (btn) { try { btn.click(); } catch { /* الزر اليدوي موجود */ } }
+        }, 350);
+      }
+      return;
+    }
+    if (status === "error" || status === "canceled") {
+      item.status = status;
+      item.message = d.error || d.message || (status === "error" ? "ما زبط التحميل." : "أُلغي التحميل.");
+      renderQueue();
+      return;
+    }
+    item.message = d.message || (status === "queued" ? "بالانتظار على الخادم…" : "عم ينزّل الفيديو…");
+    renderQueue();
+    await sleep(1000);
+  }
+}
+async function processQueue() {
+  if (processing) return;
+  processing = true;
+  try {
+    for (;;) {
+      const next = queue.find((i) => i.status === "waiting");
+      if (!next) break;
+      await runItem(next); // فشل عنصر لا يوقف البقية
+    }
+  } finally {
+    processing = false;
+  }
+}
+
+function enqueueFromField(clearField) {
+  showError(""); showNotice("");
+  const urls = extractUrls(els.url.value);
+  if (!urls.length) {
+    showError("الصق رابط فيديو صحيح أولاً (يبدأ بـ https).");
+    els.url.focus();
+    return 0;
+  }
+  const added = enqueueUrls(urls, selectedQuality());
+  if (added && clearField) {
+    els.url.value = "";
+    lastFilledByApp = "";
+    onUrlChanged();
+  }
+  if (added > 1) showNotice("أُضيف " + added + " روابط إلى قائمة الانتظار، وبيتنفذوا واحداً تلو الآخر.");
+  return added;
+}
+els.downloadBtn.addEventListener("click", () => enqueueFromField(true));
+els.queueBtn.addEventListener("click", () => {
+  if (enqueueFromField(true)) showNotice("أُضيف إلى قائمة الانتظار.");
 });
 
-els.cancelBtn.addEventListener("click", async () => {
-  if (!currentJobId) return;
-  els.cancelBtn.disabled = true;
-  els.message.textContent = "عم نلغي…";
-  try {
-    await apiJson("/api/jobs/" + encodeURIComponent(currentJobId) + "/cancel", { method: "POST" });
-  } catch (e) {
-    showError(e.message);
-  } finally {
-    els.cancelBtn.disabled = false;
+/* ---------- هدف مشاركة الويب (أندرويد) ---------- */
+(function handleShareTarget() {
+  const params = new URLSearchParams(location.search);
+  const shared = [params.get("url"), params.get("text"), params.get("title")]
+    .filter(Boolean).join("\n");
+  const found = extractUrl(shared);
+  if (!found) return;
+  history.replaceState(null, "", location.pathname);
+  fillUrl(found, "");
+  if (els.shareAutoToggle.checked) {
+    showNotice("وصل الرابط من المشاركة وبلّش التحميل لحاله 🌙");
+    enqueueFromField(true);
+  } else {
+    showNotice("وصل الرابط من المشاركة وجهزت المعاينة — اضغط «نزّلها الآن» وقت ما بدك.");
   }
-  /* الحالة النهائية تصل عبر polling */
-});
+})();
 
 /* ---------- تثبيت PWA (أندرويد/كروم) ---------- */
 let installPrompt = null;
@@ -273,3 +588,6 @@ if ("serviceWorker" in navigator) {
     navigator.serviceWorker.register("sw.js").catch(() => { /* الموقع يعمل بدونه */ });
   });
 }
+
+renderHistory();
+refreshNotifyUi();

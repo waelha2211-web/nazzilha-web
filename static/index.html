@@ -26,10 +26,10 @@
   </header>
 
   <section class="card" aria-label="تحميل فيديو">
-    <label class="field-label" for="url">رابط الفيديو</label>
+    <label class="field-label" for="url">رابط الفيديو (أو روابط، كل رابط بسطر)</label>
     <div class="url-row">
-      <input id="url" type="url" inputmode="url" autocomplete="off" autocapitalize="off"
-             spellcheck="false" dir="ltr" placeholder="https://…">
+      <textarea id="url" rows="2" inputmode="url" autocomplete="off" autocapitalize="off"
+             spellcheck="false" dir="ltr" placeholder="https://…"></textarea>
       <button id="pasteBtn" type="button" class="btn btn-ghost">لصق</button>
     </div>
     <p id="platform" class="platform" hidden></p>
@@ -58,31 +58,48 @@
     </fieldset>
 
     <button id="downloadBtn" type="button" class="btn btn-main">نزّلها الآن ⬇</button>
-
-    <div id="job" class="job" hidden>
-      <div class="progress-track" role="progressbar" aria-label="تقدم التحميل"
-           aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="progressTrack">
-        <div id="progressBar" class="progress-bar"></div>
-      </div>
-      <p class="job-line">
-        <span id="jobMessage">عم نجهّز التحميل…</span>
-        <span id="jobPercent" class="percent"></span>
-      </p>
-      <button id="cancelBtn" type="button" class="btn btn-danger" hidden>إلغاء التحميل</button>
-      <a id="fileBtn" class="btn btn-main" href="#" download hidden>تنزيل الملف على الهاتف ⬇</a>
-      <p id="fileName" class="note" dir="auto" hidden></p>
-      <p id="iosHint" class="note" hidden>على آيفون: إذا فتح الملف بالمتصفح، اضغط زر المشاركة ثم «حفظ في الملفات»،
-        أو من التنزيلات اضغط الملف واختر «حفظ الفيديو» ليصل إلى الصور إن ظهر الخيار.</p>
-    </div>
-
+    <button id="queueBtn" type="button" class="btn btn-ghost btn-wide">أضف إلى قائمة الانتظار</button>
     <p id="error" class="error" role="alert" hidden></p>
+    <p id="notice" class="note" hidden></p>
+  </section>
+
+  <section class="card" id="queueCard" aria-label="قائمة الانتظار" hidden>
+    <h2 class="section-title">قائمة الانتظار</h2>
+    <div id="queueList"></div>
+    <p class="note">تُنفّذ الروابط واحداً تلو الآخر. على آيفون قد يحجب سفاري التنزيلات
+      التلقائية المتعددة، فلكل ملف جاهز زر تنزيل يدوي واضح — نزّله قبل انتهاء
+      صلاحيته على الخادم (نحو 15 دقيقة). إذا فتح الملف بالمتصفح، اضغط زر المشاركة
+      ثم «حفظ في الملفات»، أو من التنزيلات اختر «حفظ الفيديو» ليصل إلى الصور إن ظهر الخيار.</p>
+  </section>
+
+  <section class="card" id="historyCard" aria-label="سجل التنزيلات" hidden>
+    <div class="section-head">
+      <h2 class="section-title">آخر التنزيلات</h2>
+      <button id="clearHistoryBtn" type="button" class="btn btn-ghost btn-small">مسح السجل</button>
+    </div>
+    <div id="historyList"></div>
+    <p class="note">السجل محفوظ على جهازك فقط ولا يصل إلى الخادم، والملفات نفسها
+      لا تُخزّن هنا؛ النقر على بطاقة يعيد ملء رابطها الأصلي لتحميله من جديد.</p>
+  </section>
+
+  <section class="card" aria-label="الإعدادات">
+    <h2 class="section-title">الإعدادات</h2>
+    <label class="setting">
+      <input type="checkbox" id="shareAutoToggle" checked>
+      <span>تحميل تلقائي عند المشاركة إلى «نزّلها» (أندرويد، بعد تثبيتها على الشاشة الرئيسية)</span>
+    </label>
+    <div class="setting-row">
+      <span>إشعار عند اكتمال التحميل</span>
+      <button id="notifyBtn" type="button" class="btn btn-ghost btn-small">تفعيل الإشعارات</button>
+    </div>
+    <p class="note" id="notifyNote" hidden></p>
   </section>
 
   <section class="card info">
     <h2>كيف بتشتغل؟</h2>
     <ol>
-      <li>انسخ رابط الفيديو من التطبيق (مشاركة ← نسخ الرابط).</li>
-      <li>الصقه هنا واختر الجودة.</li>
+      <li>انسخ رابط الفيديو من التطبيق (مشاركة ← نسخ الرابط)، أو شاركه مباشرة إلى «نزّلها» المثبتة على أندرويد.</li>
+      <li>الصقه هنا واختر الجودة، أو الصق روابط عدة كلٌّ بسطر لقائمة الانتظار.</li>
       <li>اضغط «نزّلها الآن» وانتظر حتى يجهز الملف.</li>
     </ol>
     <h2>خلّيها على شاشتك الرئيسية</h2>
