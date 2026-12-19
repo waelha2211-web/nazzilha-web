@@ -1,6 +1,8 @@
-"""محلّلات إنستغرام وThreads وسناب شات — منقولة من محلّلات أندرويد في
-~/workspace/nazzilha-app (InstagramParser/ThreadsParser/SnapchatParser)
-بنفس التصنيف وقوائم مضيفات CDN المسموحة. دوال نصية صرفة قابلة للاختبار.
+"""محلّلات إنستغرام وThreads وسناب شات ولايكي — الثلاثة الأولى منقولة من
+محلّلات أندرويد في ~/workspace/nazzilha-app
+(InstagramParser/ThreadsParser/SnapchatParser) بنفس التصنيف وقوائم مضيفات
+CDN المسموحة، ولايكي على النمط نفسه (og:video من صفحة جوال). دوال نصية
+صرفة قابلة للاختبار.
 """
 from __future__ import annotations
 
@@ -225,6 +227,146 @@ def snapchat_video_id(url: str) -> str | None:
         if parts[i] in ("spotlight", "t"):
             found = _safe(parts[i + 1], r"[^A-Za-z0-9_.-]")
             return found[:32] if found else None
+    return None
+
+
+# --------------------------------------------------------------- Likee
+
+_LIKEE_HOSTS = ("likee.video", "www.likee.video", "l.likee.video")
+_LIKEE_ONELINK_HOST = "likee.onelink.me"
+# مضيفا وسائط لايكي المثبتان من صفحة فيديو حقيقية — مضيفان بعينهما،
+# لا *.like.video ولا أي مضيف آخر يذكره HTML.
+_LIKEE_VIDEO_HOST = "video.like.video"
+_LIKEE_THUMB_HOST = "videosnap.like.video"
+_LIKEE_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+def is_likee_host(host: str | None) -> bool:
+    return (host or "").lower() in _LIKEE_HOSTS
+
+
+def is_likee_onelink_host(host: str | None) -> bool:
+    return (host or "").lower() == _LIKEE_ONELINK_HOST
+
+
+def is_likee_page_host(host: str | None) -> bool:
+    """مضيفات صفحات لايكي المسموحة أثناء الجلب وإعادة التوجيه."""
+    return is_likee_host(host) or is_likee_onelink_host(host)
+
+
+def likee_video_id(url: str) -> str | None:
+    """معرّف الفيديو من /v/<id> أو /@user/video/<id> أو /<id>/video/<id>."""
+    if not is_likee_host(_host(url)):
+        return None
+    parts = _path_parts(url)
+    if len(parts) == 2 and parts[0] == "v" and _LIKEE_ID_RE.match(parts[1]):
+        return parts[1]
+    if len(parts) == 3 and parts[1] == "video" and _LIKEE_ID_RE.match(parts[2]):
+        first = parts[0]
+        if first.startswith("@") and len(first) > 1:
+            return parts[2]
+        if _LIKEE_ID_RE.match(first):
+            return parts[2]
+    return None
+
+
+def likee_username(url: str) -> str | None:
+    if not is_likee_host(_host(url)):
+        return None
+    parts = _path_parts(url)
+    if len(parts) == 3 and parts[0].startswith("@") and parts[1] == "video":
+        return _safe(parts[0][1:], r"[^A-Za-z0-9_.-]")
+    return None
+
+
+def is_likee_url(url: str) -> bool:
+    if urlparse(url).scheme != "https":
+        return False
+    if is_likee_onelink_host(_host(url)):
+        return len(_path_parts(url)) >= 1
+    return likee_video_id(url) is not None
+
+
+def likee_canonical_url(url: str) -> str | None:
+    """رابط الصفحة بلا query (تتبّع المشاركة) وعلى مضيف لايكي نفسه."""
+    if likee_video_id(url) is None:
+        return None
+    path = urlparse(url).path or "/"
+    return "https://likee.video" + path
+
+
+def is_allowed_likee_media(url: str) -> bool:
+    """فقط https MP4 على video.like.video بعينه."""
+    parsed = urlparse(url)
+    if parsed.scheme != "https":
+        return False
+    if (parsed.hostname or "").lower() != _LIKEE_VIDEO_HOST:
+        return False
+    return (parsed.path or "").lower().endswith(".mp4")
+
+
+def is_allowed_likee_thumbnail(url: str) -> bool:
+    parsed = urlparse(url)
+    return (
+        parsed.scheme == "https"
+        and (parsed.hostname or "").lower() == _LIKEE_THUMB_HOST
+    )
+
+
+def parse_likee_video(html: str | None) -> Candidate | None:
+    """MP4 من og:video (أو بدائله) إن كان على مضيف وسائط لايكي المسموح."""
+    if not html:
+        return None
+    for prop in ("og:video:secure_url", "og:video:url", "og:video"):
+        raw = parse_og_tag(html, prop)
+        if not raw:
+            continue
+        url = unescape_json(raw)
+        if not is_allowed_likee_media(url):
+            continue
+        width = parse_og_tag(html, "og:video:width") or ""
+        height = parse_og_tag(html, "og:video:height") or ""
+        return Candidate(
+            url,
+            int(width) if width.isdigit() else 0,
+            int(height) if height.isdigit() else 0,
+        )
+    return None
+
+
+def parse_likee_thumbnail(html: str | None) -> str | None:
+    raw = parse_og_tag(html, "og:image") if html else None
+    if raw and is_allowed_likee_thumbnail(raw):
+        return raw
+    return None
+
+
+_LIKEE_PAGE_URL_RE = re.compile(
+    r"https://(?:www\.|l\.)?likee\.video/(?:v/[A-Za-z0-9_-]+"
+    r"|@[^/\s\"'<>]+/video/[A-Za-z0-9_-]+"
+    r"|[A-Za-z0-9_-]+/video/[A-Za-z0-9_-]+)"
+)
+_LIKEE_DEEP_ID_RE = re.compile(
+    r"(?:videoId|video_id|postId|post_id)=([A-Za-z0-9_-]{2,64})"
+)
+
+
+def parse_likee_onelink_target(html: str | None) -> str | None:
+    """وجهة فيديو لايكي من صفحة onelink الوسيطة، إن حملت واحدة أصلاً.
+
+    روابط onelink العامة (تفتح التطبيق/المتجر) لا تحمل معرّف فيديو،
+    فتعيد None. لا نثق إلا برابط صفحة لايكي صريح أو معرّف فيديو في
+    رابط عميق، ونبني الرابط النهائي بأنفسنا على likee.video.
+    """
+    if not html:
+        return None
+    text = html_lib.unescape(html).replace("\\/", "/")
+    m = _LIKEE_PAGE_URL_RE.search(text)
+    if m and likee_video_id(m.group(0)) is not None:
+        return likee_canonical_url(m.group(0))
+    m = _LIKEE_DEEP_ID_RE.search(text)
+    if m:
+        return f"https://likee.video/v/{m.group(1)}"
     return None
 
 

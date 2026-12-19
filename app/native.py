@@ -1,6 +1,7 @@
-"""المسارات الأصلية لإنستغرام وThreads وسناب شات (كما في تطبيق أندرويد):
-صفحة المنشور بـUser-Agent زاحف، إعادة توجيه يدوية مقيّدة بمضيف المنصة،
-وملفات CDN من قوائم سماح فقط. لا روابط CDN في الردود أو السجلات.
+"""المسارات الأصلية لإنستغرام وThreads وسناب شات (كما في تطبيق أندرويد)
+ولايكي على النمط نفسه: صفحة المنشور بـUser-Agent زاحف (لايكي: متصفح
+جوال، فالزاحف يحوّله للجذر بلا فيديو)، إعادة توجيه يدوية مقيّدة بمضيف
+المنصة، وملفات CDN من قوائم سماح فقط. لا روابط CDN في الردود أو السجلات.
 """
 from __future__ import annotations
 
@@ -58,6 +59,10 @@ class InstagramBlocked(Exception):
     """إنستغرام لم يكشف فيديو الريلز للزاحف — تُجرَّب طريقة yt-dlp بعدها."""
 
 
+class RedirectBlockedError(UserError):
+    """إعادة توجيه خارج مضيفات المنصة المسموحة — أُوقفت حفاظاً على الأمان."""
+
+
 def fetch_page(
     start_url: str,
     host_check: Callable[[str | None], bool],
@@ -72,7 +77,7 @@ def fetch_page(
             raise CanceledError()
         parsed = urlparse(current)
         if parsed.scheme != "https" or not host_check(parsed.hostname):
-            raise UserError(
+            raise RedirectBlockedError(
                 f"رابط {platform_ar} حوّل إلى مكان غير متوقع، "
                 "فأوقفت التحميل حفاظاً على الأمان."
             )
@@ -221,10 +226,76 @@ def resolve_snapchat(url: str, is_canceled: CancelFn) -> Resolved:
     raise UserError("تعذر جلب فيديو سناب شات، حاول مرة أخرى بعد قليل.")
 
 
+_LIKEE_NO_VIDEO = (
+    "ما لقيت فيديو عام في رابط لايكي هذا. قد يكون خاصاً أو محذوفاً أو "
+    "يحتاج تسجيل دخول، فلا يمكن تحميله مباشرة؛ جرّب رابط فيديو عام آخر."
+)
+_LIKEE_ONELINK_NO_VIDEO = (
+    "رابط لايكي هذا (onelink) لا يحمل فيديو محدداً؛ هو يفتح التطبيق أو "
+    "المتجر فقط. الصق رابط الفيديو نفسه من لايكي (مثل l.likee.video/v/…)."
+)
+
+
+def _fetch_likee_page(url: str, is_canceled: CancelFn) -> Page:
+    """صفحة فيديو لايكي بـUser-Agent جوال.
+
+    كل إعادة توجيه تبقى على مضيفات لايكي/onelink فقط مع فحص SSRF
+    (fetch_page). رابط onelink الوسيط: إن حوّل لصفحة فيديو أخذناها،
+    وإن كان صفحة وسيطة تحمل وجهة فيديو تتبّعناها، وإلا فهو رابط عام
+    بلا فيديو محدد — خطأ حاسم برسالة صريحة.
+    """
+    if parsers.is_likee_onelink_host(urlparse(url).hostname):
+        try:
+            page = fetch_page(url, parsers.is_likee_page_host, "لايكي",
+                              user_agent=BROWSER_UA, is_canceled=is_canceled)
+        except RedirectBlockedError:
+            # حوّل خارج لايكي (متجر/تطبيق): لا فيديو محدداً في هذا الرابط
+            raise DefinitiveError(_LIKEE_ONELINK_NO_VIDEO) from None
+        if parsers.likee_video_id(page.final_url) is not None:
+            return page
+        target = parsers.parse_likee_onelink_target(page.html)
+        if target is None:
+            raise DefinitiveError(_LIKEE_ONELINK_NO_VIDEO)
+        return fetch_page(target, parsers.is_likee_host, "لايكي",
+                          user_agent=BROWSER_UA, is_canceled=is_canceled)
+    canonical = parsers.likee_canonical_url(url)
+    if not canonical:
+        raise UserError(
+            "رابط لايكي هذا غير مدعوم؛ الصق رابط فيديو عام من لايكي."
+        )
+    return fetch_page(canonical, parsers.is_likee_host, "لايكي",
+                      user_agent=BROWSER_UA, is_canceled=is_canceled)
+
+
+def resolve_likee(url: str, is_canceled: CancelFn) -> Resolved:
+    page = _fetch_likee_page(url, is_canceled)
+    candidate = parsers.parse_likee_video(page.html)
+    if candidate is None:
+        # صفحة بلا og:video: خاص/محذوف/حجب — غير حاسم، تُجرَّب yt-dlp
+        # بعدها ثم تُعرض هذه الرسالة الصريحة إن فشلت هي أيضاً.
+        raise UserError(_LIKEE_NO_VIDEO)
+    video_id = parsers.likee_video_id(page.final_url) or parsers.likee_video_id(url)
+    username = parsers.likee_username(page.final_url) or parsers.likee_username(url)
+    stem = "Likee-" + (f"{username}-" if username else "") + (video_id or "video")
+    return Resolved(candidate, page.final_url, stem, "لايكي")
+
+
 # ------------------------------------------------------------------ preview
 
 def native_preview(url: str) -> dict:
-    """معاينة og:title/og:image من صفحة الزاحف؛ المدة والحجم غير معروفين (None)."""
+    """معاينة og:title/og:image من صفحة المنصة؛ المدة والحجم غير معروفين (None)."""
+    if parsers.is_likee_url(url):
+        page = _fetch_likee_page(url, lambda: False)
+        if parsers.parse_likee_video(page.html) is None:
+            raise UserError(_LIKEE_NO_VIDEO)
+        return {
+            "platform": "لايكي",
+            "title": (parsers.parse_og_tag(page.html, "og:title")
+                      or parsers.parse_html_title(page.html)),
+            "thumbnail": parsers.parse_likee_thumbnail(page.html),
+            "duration": None,
+            "approx_size": None,
+        }
     if parsers.is_threads_url(url):
         page_url, host_check, platform = url, parsers.is_threads_host, "ثريدز"
     elif parsers.is_instagram_url(url):
@@ -275,6 +346,14 @@ def download_direct(
     إعادة التوجيه تُتبع يدوياً وتبقى داخل عائلة CDN نفسها (فحص المضيف
     والامتداد لكل وجهة)، فلا تسريب إلى مضيفات أخرى.
     """
+    if not (
+        parsers.is_allowed_cdn_mp4(candidate.url)
+        or parsers.is_allowed_snap_media(candidate.url)
+        or parsers.is_allowed_likee_media(candidate.url)
+    ):
+        raise UserError(
+            "رابط ملف المنصة غير صالح، أوقفت التحميل حفاظاً على الأمان."
+        )
     assert_cdn_url_public(candidate.url)
     current = candidate.url
     for _ in range(6):
@@ -302,6 +381,7 @@ def download_direct(
                 allowed = (
                     parsers.is_allowed_cdn_mp4(nxt)
                     or parsers.is_allowed_snap_media(nxt)
+                    or parsers.is_allowed_likee_media(nxt)
                 )
                 if not allowed:
                     raise UserError(

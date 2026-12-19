@@ -25,6 +25,7 @@ const PLATFORMS = [
   [/(^|\.)x\.com$|(^|\.)twitter\.com$/, "إكس"],
   [/(^|\.)threads\.(net|com)$/, "ثريدز"],
   [/(^|\.)snapchat\.com$/, "سناب شات"],
+  [/(^|\.)likee\.video$|(^|\.)likee\.onelink\.me$/, "لايكي"],
 ];
 const QUALITY_LABELS = { best: "أفضل جودة", "1080": "1080", "720": "720", "360": "360", mp3: "MP3 صوت" };
 const LS = { quality: "nazzilha.quality", shareAuto: "nazzilha.shareAuto", history: "nazzilha.history.v1" };

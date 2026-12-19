@@ -35,6 +35,7 @@ _PLATFORM_BY_HOST = [
     (("instagram.com",), "إنستغرام"),
     (("threads.com", "threads.net"), "ثريدز"),
     (("snapchat.com",), "سناب شات"),
+    (("likee.video", "likee.onelink.me"), "لايكي"),
     (("vimeo.com",), "فيميو"),
     (("dailymotion.com", "dai.ly"), "ديلي موشن"),
     (("twitch.tv",), "تويتش"),

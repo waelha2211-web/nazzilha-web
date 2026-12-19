@@ -304,6 +304,50 @@ def _run_job(job: Job) -> None:
                 filename = clean_filename(
                     title or "Snapchat-video", output.suffix.lstrip(".") or "mp4"
                 )
+        elif parsers.is_likee_url(url):
+            try:
+                resolved = native.resolve_likee(url, job.cancel_event.is_set)
+            except DefinitiveError:
+                raise
+            except UserError:
+                resolved = None  # فشل غير حاسم: جرّب yt-dlp
+            if resolved is not None:
+                try:
+                    output, filename, note = _native_download(job, resolved, deadline)
+                except (CanceledError, DefinitiveError):
+                    raise
+                except UserError:
+                    # فشل تنزيل مباشر غير حاسم (CDN/شبكة): جرّب yt-dlp،
+                    # بعد تنظيف أي ملف جزئي حتى لا يختلط بناتجها
+                    resolved = None
+                    for child in job.dir_path.iterdir():
+                        if child.is_file():
+                            child.unlink(missing_ok=True)
+            if resolved is None:
+                _set_progress(job, 2, "عم جرّب طريقة تانية…")
+                try:
+                    output, title = engine.ytdlp_download(
+                        url, quality, job.dir_path,
+                        lambda p, m: _set_progress(job, p, m),
+                        job.cancel_event.is_set, deadline,
+                    )
+                except (CanceledError, DefinitiveError):
+                    raise
+                except UserError:
+                    raise UserError(
+                        "ما لقيت فيديو عام في رابط لايكي هذا. قد يكون "
+                        "خاصاً أو محذوفاً أو يحتاج تسجيل دخول، فلا يمكن "
+                        "تحميله مباشرة؛ جرّب رابط فيديو عام آخر."
+                    ) from None
+                filename = clean_filename(
+                    title or f"Likee-{parsers.likee_video_id(url) or 'video'}",
+                    output.suffix.lstrip(".") or "mp4",
+                )
+        elif parsers.is_likee_page_host(_hostname(url)):
+            raise DefinitiveError(
+                "روابط لايكي المدعومة هي روابط الفيديو العامة "
+                "(مثل l.likee.video/v/…)، لا صفحات الحسابات."
+            )
         elif parsers.is_instagram_host(_hostname(url)):
             raise DefinitiveError(
                 "روابط إنستغرام المدعومة هي الريلز ومنشورات الفيديو العامة، "
@@ -397,6 +441,13 @@ def _preview_sync(url: str) -> dict:
         return native.native_preview(url)
     if parsers.is_threads_url(url) or parsers.is_instagram_url(url):
         return native.native_preview(url)
+    if parsers.is_likee_url(url):
+        return native.native_preview(url)
+    if parsers.is_likee_page_host(_hostname(url)):
+        raise DefinitiveError(
+            "روابط لايكي المدعومة هي روابط الفيديو العامة "
+            "(مثل l.likee.video/v/…)، لا صفحات الحسابات."
+        )
     if parsers.is_instagram_host(_hostname(url)):
         raise DefinitiveError(
             "روابط إنستغرام المدعومة هي الريلز ومنشورات الفيديو العامة."
