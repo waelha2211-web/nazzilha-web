@@ -18,7 +18,7 @@ import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
-from urllib.parse import urljoin, urlparse
+from urllib.parse import quote, urljoin, urlparse
 
 from . import parsers
 from .config import SETTINGS
@@ -243,6 +243,7 @@ def _fetch_resource_once(
     accept: str,
     is_canceled: CancelFn,
     extra_headers: dict | None = None,
+    timeout: float = 20,
 ) -> Resource:
     current = start_url
     for _ in range(6):
@@ -270,7 +271,7 @@ def _fetch_resource_once(
                 f"{k}={v}" for k, v in cookies.items())
         request = urllib.request.Request(current, headers=headers)
         try:
-            response = _OPENER.open(request, timeout=20)
+            response = _OPENER.open(request, timeout=timeout)
         except urllib.error.HTTPError as exc:
             response = exc
         except (urllib.error.URLError, TimeoutError, OSError,
@@ -347,19 +348,37 @@ def _instagram_video_markers(html: str) -> bool:
 
 
 _INSTAGRAM_STORY_LOGIN = (
-    "ستوري إنستغرام ما بينعرض إلا بتسجيل دخول، فما منقدر ننزّله "
-    "مباشرة. الستوري بيختفي بعد 24 ساعة؛ إذا صاحبه ثبّته بهايلايت "
-    "أو نشره ريلز/بوست ابعت رابطه ومننزّله."
+    "حاولنا، وإنستغرام ما عرض الوسائط دون تسجيل دخول، فما قدرنا "
+    "ننزّل هالستوري مباشرة. الستوري بيختفي بعد 24 ساعة؛ إذا صاحبه "
+    "ثبّته بهايلايت أو نشره ريلز/بوست ابعت رابطه ومننزّله، أو جرّب "
+    "بعد قليل."
 )
 _INSTAGRAM_HIGHLIGHT_LOGIN = (
-    "هايلايت إنستغرام ما بينعرض إلا بتسجيل دخول، فما منقدر ننزّله "
-    "مباشرة. إذا صاحبه نشره ريلز/بوست ابعت رابطه ومننزّله."
+    "حاولنا، وإنستغرام ما عرض الوسائط دون تسجيل دخول، فما قدرنا "
+    "ننزّل هالهايلايت مباشرة. إذا صاحبه نشره ريلز/بوست ابعت رابطه "
+    "ومننزّله، أو جرّب بعد قليل."
+)
+_INSTAGRAM_PRIVATE = (
+    "حساب إنستغرام هذا خاص، وستوريه ما بينعرض إلا لمتابعيه "
+    "المسجلين، فما منقدر ننزّله دون تسجيل دخول. إذا صار الحساب "
+    "عاماً أو نُشر المحتوى ريلز/بوست ابعت رابطه ومننزّله."
 )
 
 
 def instagram_story_message(kind: str | None) -> str:
     return (_INSTAGRAM_HIGHLIGHT_LOGIN if kind == "highlight"
             else _INSTAGRAM_STORY_LOGIN)
+
+
+def _instagram_rate_limited_message(kind: str | None) -> str:
+    base = (
+        "حاولنا، وإنستغرام حدّد طلباتنا مؤقتاً (429) وما عرض "
+        "الوسائط دون تسجيل دخول. جرّب بعد شوية."
+    )
+    if kind == "highlight":
+        return base + " إذا صاحبه نشره ريلز/بوست ابعت رابطه ومننزّله."
+    return base + (" الستوري بيختفي بعد 24 ساعة؛ إذا صاحبه ثبّته "
+                   "بهايلايت أو نشره ريلز/بوست ابعت رابطه ومننزّله.")
 
 
 def _fetch_instagram_story_page(
@@ -385,16 +404,184 @@ def _fetch_instagram_story_page(
         raise
 
 
+# --------------------------------------- Instagram guest story/highlight
+# محاولة نظيفة كضيف بلا أي حساب: كوكيز جلسة زائر (mid/csrftoken) من
+# الصفحة الرئيسية بذاكرة المحاولة فقط، ثم web_profile_info لحل اسم
+# المستخدم، ثم reels_media لعناصر الستوري/الهايلايت. لا حسابات وهمية
+# ولا واجهات مدفوعة ولا بيانات مستخدم. خوادم مراكز البيانات قد تتلقى
+# 429/require_login رغم نجاح الطريقة على شبكة سكنية؛ عندها رسالة عربية
+# صريحة فوراً، بلا حلقات إعادة: كل خطوة مرة واحدة، و429 يوقف الكل،
+# وبديل www لـreels_media مرة واحدة فقط إن كان رد i. غير حاسم.
+
+_IG_APP_ID = "936619743392459"
+_IG_GUEST_TIMEOUT = 15
+
+
+def _ig_guest_get(
+    url: str,
+    cookies: dict,
+    referer: str | None,
+    extra_headers: dict | None,
+    is_canceled: CancelFn,
+) -> Resource:
+    """طلب ضيف واحد بلا إعادة: مضيفات إنستغرام فقط، SSRF لكل قفزة.
+
+    الكوكيز تُجمع في القاموس نفسه لطلبات المحاولة التالية وتُنسى
+    بعدها؛ لا تُسجَّل قيمها ولا تخرج في أي رد.
+    """
+    return _fetch_resource_once(
+        url, parsers.is_instagram_host, "إنستغرام", BROWSER_UA,
+        referer, cookies, "application/json, text/html;q=0.8",
+        is_canceled, dict(extra_headers or {}),
+        timeout=_IG_GUEST_TIMEOUT,
+    )
+
+
+def _ig_guest_json(resource: Resource):
+    try:
+        return json.loads(resource.text)
+    except (ValueError, TypeError):
+        return None
+
+
+def _guest_instagram_story_media(
+    url: str, quality: str, is_canceled: CancelFn,
+) -> dict | None:
+    """وسائط ستوري/هايلايت كضيف، أو None إن لم يعرضها إنستغرام.
+
+    يعيد {"items", "missing", "total", "matched", "username"} عند
+    النجاح. رابط بمعرّف وسائط: العنصر المطابق وحده (pk أو
+    pk_userid)؛ بلا معرّف أو معرّف غير موجود بين العناصر الحالية:
+    كل العناصر بترتيبها الأصلي (matched=False لتنبيه صادق عند
+    غياب المطلوب). حساب خاص و429 أخطاء حاسمة برسائلها؛ ما عداهما
+    (require_login/فراغ/عطل) يعيد None ليجرّب المتصل علامات الصفحة
+    ثم الرسالة الحاسمة. لا سجلات بروابط موقعة أو كوكيز: المرحلة
+    وكود الحالة وعدد العناصر فقط.
+    """
+    kind = parsers.instagram_kind(url)
+    username = parsers.instagram_username(url)
+    code = parsers.instagram_code(url) or ""
+    canonical = parsers.instagram_canonical_url(url) or url
+    cookies: dict = {}
+    headers = {"X-IG-App-ID": _IG_APP_ID}
+    try:
+        # 1) جلسة زائر: كوكيز mid/csrftoken بذاكرة هذه المحاولة فقط
+        boot = _ig_guest_get("https://www.instagram.com/", cookies,
+                             None, None, is_canceled)
+        log.info("ig guest stage=bootstrap status=%s", boot.status)
+        if boot.status == 429:
+            raise DefinitiveError(_instagram_rate_limited_message(kind))
+        cookies = boot.cookies
+
+        if kind == "highlight":
+            reel_id = f"highlight:{code}"
+        else:
+            # 2) حل اسم المستخدم إلى معرّفه الرقمي
+            profile_url = (
+                "https://www.instagram.com/api/v1/users/"
+                f"web_profile_info/?username={quote(username or '', safe='')}"
+            )
+            profile = _ig_guest_get(
+                profile_url, cookies,
+                f"https://www.instagram.com/{username}/",
+                headers, is_canceled)
+            log.info("ig guest stage=profile status=%s", profile.status)
+            if profile.status == 429:
+                raise DefinitiveError(
+                    _instagram_rate_limited_message(kind))
+            cookies = profile.cookies
+            info = parsers.parse_instagram_profile_info(
+                _ig_guest_json(profile)) if profile.status == 200 else None
+            if info is None:
+                return None
+            if info["is_private"]:
+                raise DefinitiveError(_INSTAGRAM_PRIVATE)
+            reel_id = info["id"]
+
+        # 3) عناصر الستوري/الهايلايت: i. أولاً، وwww مرة إن لم يحسم
+        media: dict | None = None
+        for host in ("i.instagram.com", "www.instagram.com"):
+            reels_url = (
+                f"https://{host}/api/v1/feed/reels_media/"
+                f"?reel_ids={quote(reel_id, safe=':')}"
+            )
+            reels = _ig_guest_get(reels_url, cookies, canonical,
+                                  headers, is_canceled)
+            log.info("ig guest stage=reels host=%s status=%s",
+                     host, reels.status)
+            if reels.status == 429:
+                raise DefinitiveError(
+                    _instagram_rate_limited_message(kind))
+            cookies = reels.cookies
+            if reels.status == 200:
+                parsed = parsers.parse_instagram_reels_media(
+                    _ig_guest_json(reels),
+                    QUALITY_TIERS.get(quality, 0), quality == "mp3")
+                if parsed["items"]:
+                    media = parsed
+                    break
+            # غير حاسم (require_login/فراغ/خطأ): بديل www مرة واحدة
+        if media is None:
+            return None
+    except (CanceledError, DefinitiveError):
+        raise
+    except (UserError, _TransientFetch):
+        # عطل اتصال/توجيه أثناء محاولة الضيف: غير حاسم وحده؛ علامات
+        # الصفحة ثم الرسالة الصريحة يقرران، بلا إعادة للطلبات نفسها
+        log.info("ig guest stage=failed kind=%s", kind)
+        return None
+
+    items = media["items"]
+    matched = True
+    # معرّف وسائط في الرابط (ستوري محدد): المطابق وحده إن وُجد
+    if kind == "story" and code and code != username:
+        wanted = [i for i in items
+                  if i["pk"] == code or i["pk"].split("_")[0] == code]
+        if wanted:
+            items = wanted[:1]
+        else:
+            matched = False  # انتهى/تغيّر: كل الحالي مع تنبيه صادق
+    log.info("ig guest stage=done kind=%s items=%s matched=%s",
+             kind, len(items), matched)
+    return {
+        "items": items,
+        "missing": media["missing"],
+        "total": media["total"],
+        "matched": matched,
+        "username": username,
+    }
+
+
+def _story_resolved(
+    items: list, referer: str, stem: str, note: str = "",
+) -> Resolved:
+    """عنصر واحد ملفاً مباشراً، وعدة عناصر ألبوم ZIP بترقيمها الأصلي."""
+    thumbnail = next(
+        (i.get("thumbnail") for i in items if i.get("thumbnail")), None)
+    if len(items) == 1 and items[0]["kind"] == "video":
+        return Resolved(items[0]["candidate"], referer, stem,
+                        "إنستغرام", note=note, thumbnail=thumbnail,
+                        duration=items[0].get("duration"))
+    if len(items) == 1:
+        return Resolved(
+            None, referer, stem, "إنستغرام", kind="image",
+            images=[items[0]["candidate"]], items=items, note=note,
+            thumbnail=thumbnail)
+    return Resolved(
+        None, referer, stem, "إنستغرام", kind="gallery",
+        items=items, note=note, thumbnail=thumbnail)
+
+
 def _resolve_instagram_story(
     url: str, quality: str, is_canceled: CancelFn,
 ) -> Resolved:
-    """ستوري/هايلايت: الوسائط المعروضة فعلاً فقط، وإلا رسالة صريحة.
+    """ستوري/هايلايت: محاولة ضيف أولاً، ثم علامات الصفحة، ثم صدق.
 
-    إنستغرام لا يعرض الستوري مجهولاً حتى للحسابات العامة (مثبت
-    2026-12-20)، وog:image في صفحته صورة الحساب الشخصية فلا
-    تُسلَّم أبداً. إن عُرضت وسائط يوماً ما (video_versions أو
-    image_versions2) تُنزَّل كالمعتاد: فيديو بالجودة/MP3، صورة
-    مفردة، أو عدة عناصر ZIP واحداً.
+    إن عرض إنستغرام الوسائط كضيف نُزّلت كالمعتاد: فيديو بالجودة/MP3،
+    صورة بأكبر مرشح، وكل العناصر ZIP واحداً مرقماً بمواضعها الأصلية
+    (MP3 يستخرج صوت الفيديوهات وتبقى الصور). og:image صورة الحساب
+    الشخصية فلا تُسلَّم ولا تُعايَن أبداً. بلا وسائط: رسالة حاسمة
+    صريحة، ولا yt-dlp بعدها.
     """
     kind = parsers.instagram_kind(url)
     code = parsers.instagram_code(url) or "story"
@@ -405,25 +592,44 @@ def _resolve_instagram_story(
         stem = f"Instagram-story-{username}-{code}"
     else:
         stem = f"Instagram-story-{username or code}"
+    canonical = parsers.instagram_canonical_url(url) or url
+
+    guest = _guest_instagram_story_media(url, quality, is_canceled)
+    if guest is not None and guest["items"]:
+        items = guest["items"]
+        notes: list[str] = []
+        if not guest["matched"]:
+            notes.append(
+                "الستوري المطلوب بالرابط ما عاد بين العناصر الحالية "
+                "(يمكن انتهى)، فنزّلنا كل ستوريات الحساب الحالية "
+                f"({len(items)}) في ملف ZIP واحد.")
+        elif len(items) > 1:
+            noun = "هايلايت" if kind == "highlight" else "ستوري"
+            notes.append(
+                f"نزّلنا كل عناصر ال{noun} ({len(items)}) في ملف "
+                "ZIP واحد مرقمة بترتيبها الأصلي.")
+        if guest["missing"]:
+            notes.append(
+                f"تنبيه: إنستغرام ما عرض {guest['missing']} من "
+                "العناصر، فنزّلنا المعروض فقط.")
+        if quality == "mp3" and len(items) == 1 \
+                and items[0]["kind"] == "image":
+            notes.append(
+                "اخترت MP3 لكن العنصر صورة، فحُفظت الصورة بأعلى "
+                "دقة كما هي.")
+        return _story_resolved(items, canonical, stem, " ".join(notes))
+
+    # احتياط أخير: وسائط معروضة فعلاً في صفحة الستوري نفسها
     page = _fetch_instagram_story_page(url, is_canceled)
     media = parsers.parse_instagram_story_media(
         page.html, QUALITY_TIERS.get(quality, 0), quality == "mp3")
     items = media["items"]
     if not items:
         raise DefinitiveError(instagram_story_message(kind))
-    if len(items) == 1 and items[0]["kind"] == "video":
-        return Resolved(items[0]["candidate"], page.final_url, stem,
-                        "إنستغرام", thumbnail=media["thumbnail"])
-    if len(items) == 1:
-        return Resolved(
-            None, page.final_url, stem, "إنستغرام", kind="image",
-            images=[items[0]["candidate"]],
-            thumbnail=media["thumbnail"])
-    return Resolved(
-        None, page.final_url, stem, "إنستغرام", kind="gallery",
-        items=items, thumbnail=media["thumbnail"])
-
-
+    for position, item in enumerate(items, start=1):
+        item.setdefault("position", position)
+        item.setdefault("thumbnail", media["thumbnail"])
+    return _story_resolved(items, page.final_url, stem)
 def resolve_instagram(url: str, quality: str, is_canceled: CancelFn) -> Resolved:
     canonical = parsers.instagram_canonical_url(url)
     code = parsers.instagram_code(url)
@@ -876,14 +1082,30 @@ def native_preview(url: str) -> dict:
             "approx_size": None,
         }
     if parsers.instagram_kind(url) in ("story", "highlight"):
-        # بلا وسائط معروضة: خطأ صريح برسالة تسجيل الدخول نفسها،
-        # ولا مصغّر من og:image (صورة الحساب الشخصية لا المحتوى)
+        # محاولة الضيف نفسها كالتحميل: مصغّر الستوري الحقيقي (غلاف
+        # الفيديو/الصورة نفسها) وعدد العناصر وتفصيلها، ولا مصغّر من
+        # og:image أبداً (صورة الحساب الشخصية لا المحتوى). بلا وسائط:
+        # خطأ حاسم صريح فتنهي الواجهة عنصر الانتظار فوراً.
         kind = parsers.instagram_kind(url)
-        page = _fetch_instagram_story_page(url, lambda: False)
-        media = parsers.parse_instagram_story_media(page.html)
-        items = media["items"]
-        if not items:
-            raise DefinitiveError(instagram_story_message(kind))
+        guest = _guest_instagram_story_media(url, "best", lambda: False)
+        if guest is not None and guest["items"]:
+            items = guest["items"]
+            thumbnail = next(
+                (i.get("thumbnail") for i in items
+                 if i.get("thumbnail")), None)
+            sizes = [i["candidate"].size for i in items]
+            approx_size = sum(sizes) if sizes and all(sizes) else None
+            duration = items[0].get("duration") \
+                if len(items) == 1 else None
+        else:
+            page = _fetch_instagram_story_page(url, lambda: False)
+            media = parsers.parse_instagram_story_media(page.html)
+            items = media["items"]
+            if not items:
+                raise DefinitiveError(instagram_story_message(kind))
+            thumbnail = media["thumbnail"]
+            approx_size = None
+            duration = None
         image_count = sum(1 for i in items if i["kind"] == "image")
         video_count = len(items) - image_count
         username = parsers.instagram_username(url)
@@ -893,9 +1115,9 @@ def native_preview(url: str) -> dict:
         return {
             "platform": "إنستغرام",
             "title": title,
-            "thumbnail": media["thumbnail"],
-            "duration": None,
-            "approx_size": None,
+            "thumbnail": thumbnail,
+            "duration": duration,
+            "approx_size": approx_size,
             "kind": ("gallery" if len(items) > 1
                      else items[0]["kind"]),
             "count": len(items),

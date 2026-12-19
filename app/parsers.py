@@ -19,6 +19,7 @@ class Candidate:
     width: int = 0
     height: int = 0
     ext: str = ""  # امتداد الصورة إن عُرف (jpg/png/webp/gif)
+    size: int = 0  # حجم الملف بالبايت إن أعلنته المنصة، وإلا 0
 
     @property
     def effective_size(self) -> int:
@@ -1970,3 +1971,167 @@ def parse_instagram_story_media(
             out["thumbnail"] = cand.url
     out["items"] = items
     return out
+
+
+# ------------------------------------------- Instagram guest story JSON
+# ردود JSON من واجهة إنستغرام العامة كضيف (بلا تسجيل دخول وبلا حسابات):
+# web_profile_info لحل اسم المستخدم، وreels_media لعناصر الستوري/الهايلايت.
+# دوال نقية على dict مفكوك؛ روابط الوسائط لا تمر إلا من قوائم سماح
+# cdninstagram/fbcdn نفسها (https وامتداد صريح)، فلا مضيف شبيه ولا
+# صورة شخصية (profile_pic_url لا تُقرأ هنا أصلاً).
+
+def _json_int(value) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
+def parse_instagram_profile_info(data) -> dict | None:
+    """{id, is_private, username} من web_profile_info، أو None إن غاب.
+
+    المعرّف رقمي حصراً قبل استعماله في أي رابط لاحق؛ غير الرقمي يُرفض
+    كأنه غائب فلا يُبنى رابط من قيمة غير موثوقة.
+    """
+    if not isinstance(data, dict):
+        return None
+    user = (data.get("data") or {}).get("user") \
+        if isinstance(data.get("data"), dict) else None
+    if not isinstance(user, dict):
+        return None
+    user_id = str(user.get("id") or "")
+    if not user_id.isdigit():
+        return None
+    username = user.get("username")
+    return {
+        "id": user_id,
+        "is_private": bool(user.get("is_private")),
+        "username": username if isinstance(username, str) else None,
+    }
+
+
+def _guest_image_candidate(item: dict) -> Candidate | None:
+    """أكبر مرشحي image_versions2.candidates المسموحين، أو None."""
+    versions = item.get("image_versions2")
+    candidates = versions.get("candidates") \
+        if isinstance(versions, dict) else None
+    if not isinstance(candidates, list):
+        return None
+    best: Candidate | None = None
+    for cand in candidates:
+        if not isinstance(cand, dict):
+            continue
+        url = cand.get("url")
+        if not isinstance(url, str) or not is_allowed_cdn_image(url):
+            continue
+        parsed_cand = Candidate(
+            url,
+            _json_int(cand.get("width")),
+            _json_int(cand.get("height")),
+            _image_ext(url),
+            max(0, _json_int(cand.get("size"))),
+        )
+        if best is None or (parsed_cand.width * parsed_cand.height
+                            > best.width * best.height):
+            best = parsed_cand
+    return best
+
+
+def _guest_video_candidates(item: dict) -> list[Candidate]:
+    versions = item.get("video_versions")
+    if not isinstance(versions, list):
+        return []
+    out: list[Candidate] = []
+    seen: set[str] = set()
+    for cand in versions:
+        if not isinstance(cand, dict):
+            continue
+        url = cand.get("url")
+        if not isinstance(url, str) or not is_allowed_cdn_mp4(url) \
+                or url in seen:
+            continue
+        seen.add(url)
+        out.append(Candidate(
+            url,
+            _json_int(cand.get("width")),
+            _json_int(cand.get("height")),
+            "",
+            max(0, _json_int(cand.get("size"))),
+        ))
+    return out
+
+
+def parse_instagram_reels_media(
+    data, target_tier: int = 0, audio_only: bool = False,
+) -> dict:
+    """عناصر reels_media[0].items كلها بالترتيب الأصلي.
+
+    يعيد {"items": [{"kind", "candidate", "position", "pk", "thumbnail",
+    "duration"}], "missing": عدد بلا وسائط مسموحة, "total": الكل}.
+    position هو موضع العنصر الأصلي (1..n) فيبقى ترقيم ZIP صحيحاً حتى
+    لو تعذر عنصر وسطي. الفيديو (media_type 2 أو video_versions) بدرجة
+    الجودة المطلوبة/الأصغر لـMP3 وغلافه مصغّر فقط؛ الصورة بأكبر مرشح.
+    عنصر فيديو بلا رابط مسموح يُعدّ missing ولا يُستبدل بغلافه.
+    """
+    out: dict = {"items": [], "missing": 0, "total": 0}
+    if not isinstance(data, dict):
+        return out
+    reels = data.get("reels_media")
+    if not isinstance(reels, list) or not reels \
+            or not isinstance(reels[0], dict):
+        return out
+    raw_items = reels[0].get("items")
+    if not isinstance(raw_items, list):
+        return out
+    out["total"] = len(raw_items)
+    for position, item in enumerate(raw_items, start=1):
+        if not isinstance(item, dict):
+            out["missing"] += 1
+            continue
+        pk = str(item.get("pk") or item.get("id") or "")
+        poster = _guest_image_candidate(item)
+        is_video = _json_int(item.get("media_type")) == 2 \
+            or bool(item.get("video_versions"))
+        if is_video:
+            chosen = select_candidate(
+                _guest_video_candidates(item), target_tier, audio_only)
+            if chosen is None:
+                out["missing"] += 1
+                continue
+            out["items"].append({
+                "kind": "video",
+                "candidate": chosen,
+                "position": position,
+                "pk": pk,
+                "thumbnail": poster.url if poster else None,
+                "duration": item.get("video_duration")
+                if isinstance(item.get("video_duration"), (int, float))
+                else None,
+            })
+        else:
+            if poster is None:
+                out["missing"] += 1
+                continue
+            out["items"].append({
+                "kind": "image",
+                "candidate": poster,
+                "position": position,
+                "pk": pk,
+                "thumbnail": poster.url,
+                "duration": None,
+            })
+    return out
+
+
+def instagram_guest_require_login(status: int, data, text: str = "") -> bool:
+    """هل الرد طلب تسجيل دخول صريح (401/403 أو require_login)؟"""
+    if status in (401, 403):
+        return True
+    if isinstance(data, dict):
+        message = str(data.get("message") or "").lower()
+        if "require_login" in message or "login_required" in message:
+            return True
+        if data.get("require_login") is True:
+            return True
+    lowered = (text or "").lower()
+    return "require_login" in lowered or "login_required" in lowered

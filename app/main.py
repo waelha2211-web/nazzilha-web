@@ -245,7 +245,7 @@ def _native_download(job: Job, resolved: native.Resolved, deadline: float) -> tu
         mp3 = job.dir_path / "media.mp3"
         engine.extract_mp3(raw, mp3, job.cancel_event.is_set, deadline)
         raw.unlink(missing_ok=True)
-        return mp3, clean_filename(resolved.stem, "mp3"), ""
+        return mp3, clean_filename(resolved.stem, "mp3"), resolved.note
 
     output, note = _process_watermark(
         job, resolved.platform, raw, deadline, resolved.username)
@@ -391,7 +391,9 @@ def _image_download(
                 "حجم الألبوم أكبر من الحد المسموح "
                 f"({SETTINGS.max_file_bytes // (1024 * 1024)}MB)، "
                 "جرّب جودة أدنى.")
-        converted.append((index, output, ext))
+        # ترقيم ZIP بالموضع الأصلي إن عُرف (ستوري/هايلايت): فشل عنصر
+        # وسطي أو غيابه لا يزحزح أرقام الباقي عن ترتيبها الحقيقي
+        converted.append((item.get("position") or index, output, ext))
     if not converted:
         raise UserError(
             f"تعذر تحميل عناصر الألبوم من {resolved.platform}، "
