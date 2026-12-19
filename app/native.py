@@ -6,7 +6,9 @@
 from __future__ import annotations
 
 import gzip
+import http.client
 import logging
+import re
 import ssl
 import time
 import urllib.error
@@ -53,6 +55,9 @@ class Resolved:
     referer: str
     stem: str
     platform: str
+    # اسم مستخدم سناب/لايكي إن عُرف من الرابط النهائي، لتوسيع صندوق
+    # معالجة العلامة للأسماء الطويلة؛ None يعني هامشاً افتراضياً.
+    username: str | None = None
 
 
 class InstagramBlocked(Exception):
@@ -63,7 +68,39 @@ class RedirectBlockedError(UserError):
     """إعادة توجيه خارج مضيفات المنصة المسموحة — أُوقفت حفاظاً على الأمان."""
 
 
+class _TransientFetch(Exception):
+    """انقطاع اتصال عابر أثناء جلب الصفحة (IncompleteRead ونحوه)."""
+
+
 def fetch_page(
+    start_url: str,
+    host_check: Callable[[str | None], bool],
+    platform_ar: str,
+    user_agent: str = GOOGLEBOT_UA,
+    is_canceled: CancelFn = lambda: False,
+) -> Page:
+    """جلب صفحة منشور مع إعادة محاولة عند انقطاع عابر (حتى 3 مرات).
+
+    الانقطاعات العابرة (IncompleteRead/انفصال) لوحظت فعلياً على شبكات
+    وسيطة وكانت تُفشل الجلب رغم أن إعادة المحاولة تنجح. أخطاء HTTP
+    الحاسمة وإعادة التوجيه خارج المضيف لا تُعاد.
+    """
+    for attempt in range(3):
+        if is_canceled():
+            raise CanceledError()
+        try:
+            return _fetch_page_once(start_url, host_check, platform_ar,
+                                    user_agent, is_canceled)
+        except _TransientFetch:
+            if attempt == 2:
+                raise UserError(
+                    f"تعذر الاتصال بـ{platform_ar}، حاول مرة أخرى بعد قليل."
+                ) from None
+            time.sleep(0.5 * (attempt + 1))
+    raise UserError(f"تعذر الاتصال بـ{platform_ar}، حاول مرة أخرى بعد قليل.")
+
+
+def _fetch_page_once(
     start_url: str,
     host_check: Callable[[str | None], bool],
     platform_ar: str,
@@ -92,10 +129,9 @@ def fetch_page(
             response = _OPENER.open(request, timeout=20)
         except urllib.error.HTTPError as exc:
             response = exc  # للتعامل الموحّد مع أكواد الحالة والترويسات
-        except (urllib.error.URLError, TimeoutError, OSError):
-            raise UserError(
-                f"تعذر الاتصال بـ{platform_ar}، حاول مرة أخرى بعد قليل."
-            ) from None
+        except (urllib.error.URLError, TimeoutError, OSError,
+                http.client.HTTPException):
+            raise _TransientFetch() from None
         with response:
             code = response.getcode() or 0
             if code in _REDIRECT_CODES:
@@ -117,7 +153,10 @@ def fetch_page(
                 raise UserError(
                     f"{platform_ar} رد بخطأ (HTTP {code}). حاول مرة أخرى بعد قليل."
                 )
-            raw = response.read(_PAGE_CAP + 1)[:_PAGE_CAP]
+            try:
+                raw = response.read(_PAGE_CAP + 1)[:_PAGE_CAP]
+            except (http.client.HTTPException, TimeoutError, OSError):
+                raise _TransientFetch() from None
             if (response.headers.get("Content-Encoding") or "").lower() == "gzip":
                 try:
                     raw = gzip.decompress(raw)
@@ -214,7 +253,7 @@ def resolve_snapchat(url: str, is_canceled: CancelFn) -> Resolved:
                         or parsers.snapchat_video_id(url))
             stem = ("Snapchat-" + (f"{username}-" if username else "")
                     + (video_id or "video"))
-            return Resolved(candidate, page.final_url, stem, "سناب شات")
+            return Resolved(candidate, page.final_url, stem, "سناب شات", username)
         saw_page_without_video = True
     if saw_page_without_video:
         raise DefinitiveError(
@@ -277,7 +316,7 @@ def resolve_likee(url: str, is_canceled: CancelFn) -> Resolved:
     video_id = parsers.likee_video_id(page.final_url) or parsers.likee_video_id(url)
     username = parsers.likee_username(page.final_url) or parsers.likee_username(url)
     stem = "Likee-" + (f"{username}-" if username else "") + (video_id or "video")
-    return Resolved(candidate, page.final_url, stem, "لايكي")
+    return Resolved(candidate, page.final_url, stem, "لايكي", username)
 
 
 # ------------------------------------------------------------------ preview
@@ -332,6 +371,14 @@ def native_preview(url: str) -> dict:
 
 # ------------------------------------------------------------- direct file
 
+def _allowed_media_url(url: str) -> bool:
+    return (
+        parsers.is_allowed_cdn_mp4(url)
+        or parsers.is_allowed_snap_media(url)
+        or parsers.is_allowed_likee_media(url)
+    )
+
+
 def download_direct(
     candidate: parsers.Candidate,
     referer: str,
@@ -344,86 +391,150 @@ def download_direct(
     """تنزيل MP4 مباشر من CDN مسموح، بتقدم وإلغاء وسقف حجم ومهلة.
 
     إعادة التوجيه تُتبع يدوياً وتبقى داخل عائلة CDN نفسها (فحص المضيف
-    والامتداد لكل وجهة)، فلا تسريب إلى مضيفات أخرى.
+    والامتداد لكل وجهة)، فلا تسريب إلى مضيفات أخرى. عند انقطاع عابر
+    منتصف الملف (لوحظ فعلياً: IncompleteRead وملفات مقصوصة بصمت)
+    يُستأنف بـRange من حيث توقف حتى يكتمل الطول المعلن، بحد 80 محاولة
+    و10 محاولات متعثرة متتالية بلا تقدم وضمن المهلة وسقف الحجم نفسيهما؛ إن تجاهل الخادم Range
+    (200 بدل 206) نبدأ من الصفر. ملف ناقص لا يُسلَّم أبداً: إما كامل
+    بطوله المعلن وإما خطأ عربي صريح (فتُجرَّب طريقة بديلة إن وُجدت).
     """
-    if not (
-        parsers.is_allowed_cdn_mp4(candidate.url)
-        or parsers.is_allowed_snap_media(candidate.url)
-        or parsers.is_allowed_likee_media(candidate.url)
-    ):
+    if not _allowed_media_url(candidate.url):
         raise UserError(
             "رابط ملف المنصة غير صالح، أوقفت التحميل حفاظاً على الأمان."
         )
     assert_cdn_url_public(candidate.url)
     current = candidate.url
-    for _ in range(6):
-        if is_canceled():
-            raise CanceledError()
-        request = urllib.request.Request(current, headers={
-            "User-Agent": BROWSER_UA,
-            "Referer": referer,
-        })
-        try:
-            response = _OPENER.open(request, timeout=30)
-        except urllib.error.HTTPError as exc:
-            response = exc
-        except (urllib.error.URLError, TimeoutError, OSError):
-            raise UserError(
-                f"تعذر تحميل الفيديو من خادم {platform_ar}، حاول مرة أخرى بعد قليل."
-            ) from None
-        with response:
-            code = response.getcode() or 0
-            if code in _REDIRECT_CODES:
-                location = response.headers.get("Location")
-                if not location:
-                    break
-                nxt = urljoin(current, location)
-                allowed = (
-                    parsers.is_allowed_cdn_mp4(nxt)
-                    or parsers.is_allowed_snap_media(nxt)
-                    or parsers.is_allowed_likee_media(nxt)
-                )
-                if not allowed:
-                    raise UserError(
-                        "حوّل خادم المنصة التحميل إلى مكان غير متوقع، "
-                        "فأوقفته حفاظاً على الأمان."
-                    )
-                assert_cdn_url_public(nxt)
-                current = nxt
-                continue
-            if code < 200 or code >= 300:
+    done = 0
+    total = 0  # الطول الكلي المعلن؛ 0 يعني غير معروف بعد
+    redirects = 0
+    attempts = 0
+    stalled = 0  # محاولات متتالية بلا أي تقدم في البايتات
+    with dest.open("wb") as out:
+        while True:
+            if is_canceled():
+                raise CanceledError()
+            if time.monotonic() > deadline:
+                raise UserError("تجاوزت المهمة مهلتها القصوى فأُوقفت.")
+            if total and done >= total:
+                break
+            attempts += 1
+            if attempts > 80 or stalled >= 10:
                 raise UserError(
-                    f"تعذر تحميل الفيديو من خادم {platform_ar} (HTTP {code})، "
+                    f"تعذر إكمال تحميل الفيديو من خادم {platform_ar}؛ "
+                    "الاتصال ينقطع، حاول مرة أخرى بعد قليل."
+                )
+            done_before = done
+            headers = {"User-Agent": BROWSER_UA, "Referer": referer}
+            if done:
+                headers["Range"] = f"bytes={done}-"
+            request = urllib.request.Request(current, headers=headers)
+            try:
+                response = _OPENER.open(request, timeout=30)
+            except urllib.error.HTTPError as exc:
+                response = exc
+            except (urllib.error.URLError, TimeoutError, OSError,
+                    http.client.HTTPException):
+                if done or attempts < 3:
+                    time.sleep(0.5)
+                    continue
+                raise UserError(
+                    f"تعذر تحميل الفيديو من خادم {platform_ar}، "
                     "حاول مرة أخرى بعد قليل."
-                )
-            length = response.headers.get("Content-Length")
-            total = int(length) if length and length.isdigit() else 0
-            if total > SETTINGS.max_file_bytes:
-                raise UserError(
-                    f"حجم الفيديو أكبر من الحد المسموح "
-                    f"({SETTINGS.max_file_bytes // (1024*1024)}MB)، جرّب جودة أدنى."
-                )
-            done = 0
-            with dest.open("wb") as out:
-                while True:
-                    if is_canceled():
-                        raise CanceledError()
-                    if time.monotonic() > deadline:
-                        raise UserError("تجاوزت المهمة مهلتها القصوى فأُوقفت.")
-                    chunk = response.read(64 * 1024)
-                    if not chunk:
-                        break
-                    done += len(chunk)
-                    if done > SETTINGS.max_file_bytes:
+                ) from None
+            with response:
+                code = response.getcode() or 0
+                if code in _REDIRECT_CODES:
+                    location = response.headers.get("Location")
+                    redirects += 1
+                    if not location or redirects > 6:
                         raise UserError(
-                            f"حجم الفيديو أكبر من الحد المسموح "
-                            f"({SETTINGS.max_file_bytes // (1024*1024)}MB)، "
-                            "جرّب جودة أدنى."
+                            f"حوّل خادم {platform_ar} التحميل مرات كثيرة "
+                            "دون الوصول إلى الملف."
                         )
-                    out.write(chunk)
-                    if total:
-                        on_progress(min(99.0, done * 100.0 / total), "جارٍ التحميل…")
-            if done == 0:
-                raise UserError(f"وصل ملف فارغ من خادم {platform_ar}، حاول مرة أخرى.")
-            return dest
-    raise UserError(f"حوّل خادم {platform_ar} التحميل مرات كثيرة دون الوصول إلى الملف.")
+                    nxt = urljoin(current, location)
+                    if not _allowed_media_url(nxt):
+                        raise UserError(
+                            "حوّل خادم المنصة التحميل إلى مكان غير متوقع، "
+                            "فأوقفته حفاظاً على الأمان."
+                        )
+                    assert_cdn_url_public(nxt)
+                    current = nxt
+                    continue
+                if code == 416 and total and done >= total:
+                    break
+                if code < 200 or code >= 300:
+                    raise UserError(
+                        f"تعذر تحميل الفيديو من خادم {platform_ar} "
+                        f"(HTTP {code})، حاول مرة أخرى بعد قليل."
+                    )
+                if done and code == 200:
+                    # الخادم تجاهل Range: إعادة من الصفر حتى لا يتضاعف المحتوى
+                    out.seek(0)
+                    out.truncate()
+                    done = 0
+                if code == 206:
+                    range_match = re.match(
+                        r"bytes (\d+)-(\d+)/(\d+|\*)",
+                        response.headers.get("Content-Range") or "",
+                    )
+                    if not range_match or int(range_match.group(1)) != done:
+                        # استئناف من موضع لا يطابق ما عندنا: لا نخلط البيانات
+                        out.seek(0)
+                        out.truncate()
+                        done = 0
+                        total = 0
+                        continue
+                    if range_match.group(3) != "*":
+                        total = int(range_match.group(3))
+                length = response.headers.get("Content-Length")
+                if length and length.isdigit():
+                    declared = int(length)
+                    total = done + declared if code == 206 else declared
+                if total > SETTINGS.max_file_bytes:
+                    raise UserError(
+                        "حجم الفيديو أكبر من الحد المسموح "
+                        f"({SETTINGS.max_file_bytes // (1024*1024)}MB)، "
+                        "جرّب جودة أدنى."
+                    )
+                clean_eof = False
+                try:
+                    while True:
+                        if is_canceled():
+                            raise CanceledError()
+                        if time.monotonic() > deadline:
+                            raise UserError("تجاوزت المهمة مهلتها القصوى فأُوقفت.")
+                        chunk = response.read(64 * 1024)
+                        if not chunk:
+                            clean_eof = True
+                            break
+                        done += len(chunk)
+                        if done > SETTINGS.max_file_bytes:
+                            raise UserError(
+                                "حجم الفيديو أكبر من الحد المسموح "
+                                f"({SETTINGS.max_file_bytes // (1024*1024)}MB)، "
+                                "جرّب جودة أدنى."
+                            )
+                        out.write(chunk)
+                        if total:
+                            on_progress(min(99.0, done * 100.0 / total),
+                                        "جارٍ التحميل…")
+                except http.client.IncompleteRead as exc:
+                    if exc.partial:
+                        done += len(exc.partial)
+                        out.write(exc.partial)
+                    # ناقص: الحلقة الخارجية تستأنف بـRange
+                except (TimeoutError, OSError, http.client.HTTPException):
+                    pass  # انقطاع عابر: استئناف من done
+            if not total and clean_eof:
+                break  # لا طول معلن ونهاية نظيفة: التدفق اكتمل كما قبل
+            stalled = stalled + 1 if done == done_before else 0
+            if done < total or not clean_eof:
+                time.sleep(0.3)  # ناقص أو منقطع: استئناف بالحلقة الخارجية
+    if done == 0:
+        raise UserError(f"وصل ملف فارغ من خادم {platform_ar}، حاول مرة أخرى.")
+    if total and done < total:
+        raise UserError(
+            f"تعذر إكمال تحميل الفيديو من خادم {platform_ar}، "
+            "حاول مرة أخرى بعد قليل."
+        )
+    return dest

@@ -168,8 +168,50 @@ def _finish(job: Job, status: str, message: str, error: str | None = None) -> No
     job.url = ""  # لا نحتفظ بالرابط بعد انتهاء المهمة
 
 
+def _process_watermark(
+    job: Job, platform: str, source: Path, deadline: float,
+    username: str | None = None,
+) -> tuple[Path, str]:
+    """معالجة علامة سناب/لايكي الموقوتة؛ يعيد (الملف، ملاحظة عربية).
+
+    فشل المعالجة لا يُفشل التحميل أبداً: يُسلَّم الأصلي مع تنبيه صريح.
+    MP3 لا يمر هنا أصلاً (يُستخرج من الصوت الأصلي دون قص أو معالجة).
+    """
+    assert job.dir_path is not None
+    if platform not in ("سناب شات", "لايكي") or job.quality == "mp3":
+        return source, ""
+    _set_progress(job, 95, f"عم عالج علامة {platform}…")
+    processed = job.dir_path / "media-processed.mp4"
+    if processed == source:
+        processed = job.dir_path / "media-processed-2.mp4"
+    try:
+        if platform == "سناب شات":
+            engine.blur_snapchat_watermark(
+                source, processed, job.cancel_event.is_set, deadline,
+                target_tier=engine.QUALITY_TIERS.get(job.quality, 0),
+                username=username,
+            )
+        else:
+            engine.process_likee_watermark(
+                source, processed, job.cancel_event.is_set, deadline,
+                target_tier=engine.QUALITY_TIERS.get(job.quality, 0),
+                username=username,
+            )
+    except CanceledError:
+        raise
+    except UserError:
+        processed.unlink(missing_ok=True)
+        return source, (
+            f"تعذرت معالجة علامة {platform} هذه المرة، "
+            "فالملف هو الأصلي بعلامته."
+        )
+    if source != processed:
+        source.unlink(missing_ok=True)
+    return processed, ""
+
+
 def _native_download(job: Job, resolved: native.Resolved, deadline: float) -> tuple[Path, str, str]:
-    """تنزيل ملف CDN مباشر + MP3/تمويه سناب عند الحاجة. يعيد (ملف، اسم، ملاحظة)."""
+    """تنزيل ملف CDN مباشر + MP3/معالجة علامة سناب أو لايكي. يعيد (ملف، اسم، ملاحظة)."""
     assert job.dir_path is not None
     cand = resolved.candidate
     if cand.width and cand.height:
@@ -195,24 +237,8 @@ def _native_download(job: Job, resolved: native.Resolved, deadline: float) -> tu
         raw.unlink(missing_ok=True)
         return mp3, clean_filename(resolved.stem, "mp3"), ""
 
-    note = ""
-    output = raw
-    if resolved.platform == "سناب شات":
-        _set_progress(job, 95, "عم موّه علامة سناب…")
-        blurred = job.dir_path / "media-blurred.mp4"
-        try:
-            engine.blur_snapchat_watermark(
-                raw, blurred, job.cancel_event.is_set, deadline,
-                target_tier=engine.QUALITY_TIERS.get(job.quality, 0),
-            )
-            output = blurred
-            raw.unlink(missing_ok=True)
-        except CanceledError:
-            raise
-        except UserError:
-            # فشل التمويه لا يُفشل التحميل: يُسلَّم الأصلي مع تنبيه صريح
-            blurred.unlink(missing_ok=True)
-            note = "تعذر تمويه علامة سناب هذه المرة، فالملف هو الأصلي بعلامته."
+    output, note = _process_watermark(
+        job, resolved.platform, raw, deadline, resolved.username)
     return output, clean_filename(resolved.stem, "mp4"), note
 
 
@@ -285,8 +311,17 @@ def _run_job(job: Job) -> None:
             except UserError:
                 resolved = None  # فشل جلب غير حاسم: جرّب yt-dlp
             if resolved is not None:
-                output, filename, note = _native_download(job, resolved, deadline)
-            else:
+                try:
+                    output, filename, note = _native_download(job, resolved, deadline)
+                except (CanceledError, DefinitiveError):
+                    raise
+                except UserError:
+                    # فشل تنزيل مباشر غير حاسم (CDN/شبكة): جرّب yt-dlp
+                    resolved = None
+                    for child in job.dir_path.iterdir():
+                        if child.is_file():
+                            child.unlink(missing_ok=True)
+            if resolved is None:
                 _set_progress(job, 2, "عم جرّب طريقة تانية…")
                 try:
                     output, title = engine.ytdlp_download(
@@ -301,6 +336,9 @@ def _run_job(job: Job) -> None:
                         "تعذر تحميل فيديو سناب شات هذا؛ قد يكون خاصاً أو "
                         "منتهياً أو بلا نسخة عامة. جرّب رابط Spotlight عام آخر."
                     ) from None
+                output, note = _process_watermark(
+                    job, "سناب شات", output, deadline,
+                    parsers.snapchat_username(url))
                 filename = clean_filename(
                     title or "Snapchat-video", output.suffix.lstrip(".") or "mp4"
                 )
@@ -339,6 +377,9 @@ def _run_job(job: Job) -> None:
                         "خاصاً أو محذوفاً أو يحتاج تسجيل دخول، فلا يمكن "
                         "تحميله مباشرة؛ جرّب رابط فيديو عام آخر."
                     ) from None
+                output, note = _process_watermark(
+                    job, "لايكي", output, deadline,
+                    parsers.likee_username(url))
                 filename = clean_filename(
                     title or f"Likee-{parsers.likee_video_id(url) or 'video'}",
                     output.suffix.lstrip(".") or "mp4",
