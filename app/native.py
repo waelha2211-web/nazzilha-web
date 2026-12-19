@@ -67,6 +67,15 @@ class Resolved:
     http_headers: dict | None = None
     title: str | None = None
     duration: float | None = None
+    # نوع المحتوى: video (افتراضي) أو image أو gallery (ألبوم صور -> ZIP)
+    kind: str = "video"
+    images: list = None  # مرشحو صور مرتبة عند image/gallery
+    note: str = ""  # ملاحظة صدق (مختلط/جزئي) تصل المستخدم مع النتيجة
+    thumbnail: str | None = None
+
+    def __post_init__(self):
+        if self.images is None:
+            self.images = []
 
 
 class InstagramBlocked(Exception):
@@ -192,6 +201,7 @@ def fetch_resource(
     cookies: dict | None = None,
     accept: str = "text/html,application/xhtml+xml",
     is_canceled: CancelFn = lambda: False,
+    extra_headers: dict | None = None,
 ) -> Resource:
     """جلب مورد مشغّل (صفحة/JSON) بكوكيز ومرجع، مع إعادة محاولة عابرة.
 
@@ -208,6 +218,7 @@ def fetch_resource(
             return _fetch_resource_once(
                 start_url, host_check, platform_ar, user_agent,
                 referer, dict(cookies or {}), accept, is_canceled,
+                dict(extra_headers or {}),
             )
         except _TransientFetch:
             if attempt == 2:
@@ -227,6 +238,7 @@ def _fetch_resource_once(
     cookies: dict,
     accept: str,
     is_canceled: CancelFn,
+    extra_headers: dict | None = None,
 ) -> Resource:
     current = start_url
     for _ in range(6):
@@ -245,6 +257,8 @@ def _fetch_resource_once(
             "Accept-Language": "ar,en;q=0.8",
             "Accept-Encoding": "gzip",
         }
+        if extra_headers:
+            headers.update(extra_headers)
         if referer:
             headers["Referer"] = referer
         if cookies:
@@ -320,6 +334,14 @@ def resolve_threads(url: str, quality: str, is_canceled: CancelFn) -> Resolved:
     return Resolved(chosen, page.final_url, stem, "ثريدز")
 
 
+def _instagram_video_markers(html: str) -> bool:
+    """علامات منشور فيديو صريحة (لا غلاف صورة وحده)."""
+    if '"carousel_media"' in html:
+        return False  # كاروسيل (ولو مختلط): الصور تُقرأ مع عدّ الفيديو
+    return ('"media_type":2' in html or '"is_video":true' in html
+            or '"video_versions"' in html)
+
+
 def resolve_instagram(url: str, quality: str, is_canceled: CancelFn) -> Resolved:
     canonical = parsers.instagram_canonical_url(url)
     code = parsers.instagram_code(url)
@@ -335,6 +357,25 @@ def resolve_instagram(url: str, quality: str, is_canceled: CancelFn) -> Resolved
         )
         assert chosen is not None
         return Resolved(chosen, page.final_url, stem, "إنستغرام")
+
+    # منشور صور /p/ (مفرد أو كاروسيل): كل الصور بأعلى دقة، والألبوم
+    # ZIP واحد. لا نلمس /reel/ و/tv/ أبداً هنا: غياب فيديوهما حجب لا
+    # صورة. ومنشور فيديو /p/ حُجب فيديوه (علامات فيديو بلا مرشحين)
+    # لا نسلّم غلافه صورةً بصمت؛ يكمل لمسار الحجب الصريح أدناه.
+    if parsers.instagram_kind(url) == "p" and not _instagram_video_markers(page.html):
+        parsed_images = parsers.parse_instagram_images(page.html)
+        if parsed_images["images"]:
+            images = parsed_images["images"]
+            note = ""
+            if parsed_images["video_children"]:
+                note = ("هذا المنشور مختلط (صور وفيديو)؛ نزّلنا الصور "
+                        f"كلها ({len(images)})، وفيديوهات المنشور لم "
+                        "تُضمَّن.")
+            return Resolved(
+                None, page.final_url, stem, "إنستغرام",
+                kind="gallery" if len(images) > 1 else "image",
+                images=images, note=note,
+            )
 
     embed_html = None
     embed_url = parsers.instagram_embed_url(url)
@@ -355,7 +396,11 @@ def resolve_instagram(url: str, quality: str, is_canceled: CancelFn) -> Resolved
         parsers.instagram_kind(url), page.html, embed_html
     )
     if classification == "PHOTO_POST":
-        raise DefinitiveError("هذا المنشور صورة/صور ولا يحتوي فيديو، فلا شيء لتحميله.")
+        # صور ظاهرة لكن بلا روابط قابلة للتحميل (حجب/تغيّر بنية)
+        raise DefinitiveError(
+            "هذا المنشور صور، لكن إنستغرام لم يكشف روابط الصور "
+            "للتحميل المباشر حالياً؛ جرّب منشوراً آخر أو بعد قليل."
+        )
     raise InstagramBlocked(classification)
 
 
@@ -643,6 +688,33 @@ def resolve_dailymotion(url: str, is_canceled: CancelFn) -> Resolved:
 
 def native_preview(url: str) -> dict:
     """معاينة من صفحة المنصة أو بيانات مشغّلها؛ الغائب يبقى None، لا اختراع."""
+    if parsers.is_pinterest_url(url):
+        resolved = resolve_pinterest(url, "best", lambda: False)
+        thumbnail = resolved.thumbnail
+        if resolved.images:
+            thumbnail = thumbnail or resolved.images[0].url
+        return {
+            "platform": "بينترست",
+            "title": resolved.title,
+            "thumbnail": thumbnail,
+            "duration": resolved.duration,
+            "approx_size": None,
+            "kind": resolved.kind,
+            "count": len(resolved.images) if resolved.images else 1,
+        }
+    if parsers.is_reddit_url(url):
+        resolved = resolve_reddit(url, "best", lambda: False)
+        thumbnail = resolved.thumbnail or (
+            resolved.images[0].url if resolved.images else None)
+        return {
+            "platform": "ريديت",
+            "title": resolved.title,
+            "thumbnail": thumbnail,
+            "duration": resolved.duration,
+            "approx_size": None,
+            "kind": resolved.kind,
+            "count": len(resolved.images) if resolved.images else 1,
+        }
     if parsers.is_kwai_url(url):
         page = _fetch_kwai_page(url, lambda: False)
         if parsers.parse_kwai_video(page.html) is None:
@@ -719,12 +791,22 @@ def native_preview(url: str) -> dict:
     if thumbnail and not thumbnail.startswith("https://"):
         thumbnail = None
     title = parsers.parse_og_tag(page.html, "og:title") or parsers.parse_html_title(page.html)
+    kind, count = "video", 1
+    if platform == "إنستغرام" and parsers.instagram_kind(url) == "p" \
+            and not _instagram_video_markers(page.html):
+        parsed_images = parsers.parse_instagram_images(page.html)
+        if parsed_images["images"]:
+            count = len(parsed_images["images"])
+            kind = "gallery" if count > 1 else "image"
+            thumbnail = thumbnail or parsed_images["images"][0].url
     return {
         "platform": platform,
         "title": title,
         "thumbnail": thumbnail,
         "duration": None,
         "approx_size": None,
+        "kind": kind,
+        "count": count,
     }
 
 
@@ -737,8 +819,167 @@ def _allowed_media_url(url: str) -> bool:
         or parsers.is_allowed_likee_media(url)
         or parsers.is_allowed_kwai_media(url)
         or parsers.is_allowed_vimeo_media(url)
+        or parsers.is_allowed_pinterest_media(url)
+        or parsers.is_allowed_reddit_media(url)
     )
 
+
+def _allowed_image_url(url: str) -> bool:
+    return (
+        parsers.is_allowed_cdn_image(url)
+        or parsers.is_allowed_pinterest_image(url)
+        or parsers.is_allowed_reddit_image(url)
+    )
+
+
+def download_image(
+    candidate: parsers.Candidate,
+    referer: str,
+    dest: Path,
+    platform_ar: str,
+    on_progress: ProgressFn,
+    is_canceled: CancelFn,
+    deadline: float,
+) -> Path:
+    """تنزيل صورة من CDN مسموح فقط، بإلغاء وسقف حجم ومهلة واستئناف.
+
+    إعادة التوجيه يدوية وتبقى داخل قوائم سماح الصور، وفحص SSRF لكل
+    وجهة. الانقطاع منتصف الصورة (IncompleteRead لوحظ فعلياً على
+    i.pinimg.com) يُستأنف بـRange من حيث توقف حتى يكتمل الطول
+    المعلن، بحد محاولات متعثرة؛ صورة ناقصة لا تُسلَّم أبداً.
+    """
+    if not _allowed_image_url(candidate.url):
+        raise UserError(
+            "رابط صورة المنصة غير صالح، أوقفت التحميل حفاظاً على الأمان."
+        )
+    current = candidate.url
+    done = 0
+    total = 0
+    redirects = 0
+    attempts = 0
+    stalled = 0
+    with dest.open("wb") as out:
+        while True:
+            if is_canceled():
+                raise CanceledError()
+            if time.monotonic() > deadline:
+                raise UserError("تجاوزت المهمة مهلتها القصوى فأُوقفت.")
+            if total and done >= total:
+                break
+            attempts += 1
+            if attempts > 40 or stalled >= 8:
+                raise UserError(
+                    f"تعذر إكمال تحميل الصورة من خادم {platform_ar}؛ "
+                    "الاتصال ينقطع، حاول مرة أخرى بعد قليل."
+                )
+            done_before = done
+            assert_cdn_url_public(current)
+            headers = {"User-Agent": BROWSER_UA, "Referer": referer}
+            if done:
+                headers["Range"] = f"bytes={done}-"
+            request = urllib.request.Request(current, headers=headers)
+            try:
+                response = _OPENER.open(request, timeout=30)
+            except urllib.error.HTTPError as exc:
+                response = exc
+            except (urllib.error.URLError, TimeoutError, OSError,
+                    http.client.HTTPException):
+                if done or attempts < 3:
+                    time.sleep(0.5)
+                    continue
+                raise UserError(
+                    f"تعذر تحميل الصورة من خادم {platform_ar}، "
+                    "حاول مرة أخرى بعد قليل."
+                ) from None
+            clean_eof = False
+            with response:
+                code = response.getcode() or 0
+                if code in _REDIRECT_CODES:
+                    location = response.headers.get("Location")
+                    redirects += 1
+                    if not location or redirects > 6:
+                        raise UserError(
+                            f"حوّل خادم {platform_ar} الصورة مرات كثيرة "
+                            "دون الوصول إليها."
+                        )
+                    nxt = urljoin(current, location)
+                    if not _allowed_image_url(nxt):
+                        raise UserError(
+                            "حوّل خادم المنصة الصورة إلى مكان غير متوقع، "
+                            "فأوقفت التحميل حفاظاً على الأمان."
+                        )
+                    current = nxt
+                    continue
+                if code == 416 and total and done >= total:
+                    break
+                if code < 200 or code >= 300:
+                    raise UserError(
+                        f"تعذر تحميل الصورة من خادم {platform_ar} "
+                        f"(HTTP {code})، حاول مرة أخرى بعد قليل."
+                    )
+                if done and code == 200:
+                    out.seek(0)
+                    out.truncate()
+                    done = 0
+                if code == 206:
+                    range_match = re.match(
+                        r"bytes (\d+)-(\d+)/(\d+|\*)",
+                        response.headers.get("Content-Range") or "",
+                    )
+                    if not range_match or int(range_match.group(1)) != done:
+                        out.seek(0)
+                        out.truncate()
+                        done = 0
+                        total = 0
+                        continue
+                    if range_match.group(3) != "*":
+                        total = int(range_match.group(3))
+                length = response.headers.get("Content-Length")
+                if length and length.isdigit():
+                    declared = int(length)
+                    total = done + declared if code == 206 else declared
+                if total > SETTINGS.max_file_bytes:
+                    raise UserError(
+                        "حجم الصورة أكبر من الحد المسموح "
+                        f"({SETTINGS.max_file_bytes // (1024*1024)}MB)."
+                    )
+                try:
+                    while True:
+                        if is_canceled():
+                            raise CanceledError()
+                        if time.monotonic() > deadline:
+                            raise UserError("تجاوزت المهمة مهلتها القصوى فأُوقفت.")
+                        chunk = response.read(64 * 1024)
+                        if not chunk:
+                            clean_eof = True
+                            break
+                        done += len(chunk)
+                        if done > SETTINGS.max_file_bytes:
+                            raise UserError(
+                                "حجم الصورة أكبر من الحد المسموح "
+                                f"({SETTINGS.max_file_bytes // (1024*1024)}MB)."
+                            )
+                        out.write(chunk)
+                        if total:
+                            on_progress(min(99.0, done * 100.0 / total),
+                                        "جارٍ تحميل الصورة…")
+                except http.client.IncompleteRead as exc:
+                    if exc.partial:
+                        done += len(exc.partial)
+                        out.write(exc.partial)
+                except (TimeoutError, OSError, http.client.HTTPException):
+                    pass
+            if not total and clean_eof:
+                break
+            stalled = stalled + 1 if done == done_before else 0
+            if done < total or not clean_eof:
+                time.sleep(0.3)
+    if done == 0:
+        raise UserError(f"وصلت صورة فارغة من خادم {platform_ar}، حاول مرة أخرى.")
+    if total and done < total:
+        raise UserError(
+            f"تعذر إكمال تحميل الصورة من خادم {platform_ar}، حاول مرة أخرى.")
+    return dest
 
 def download_direct(
     candidate: parsers.Candidate,
@@ -899,3 +1140,211 @@ def download_direct(
             "حاول مرة أخرى بعد قليل."
         )
     return dest
+
+
+# ------------------------------------------------------- Pinterest / Reddit
+
+_PINTEREST_BOARD_MSG = (
+    "هذا رابط لوحة أو حساب بينترست، لا دبوس محدد. افتح الدبوس نفسه "
+    "والصق رابطه (مثل pinterest.com/pin/…)."
+)
+_REDDIT_BLOCKED_MSG = (
+    "Reddit يحجب خادم الويب حالياً، جرّب تطبيق نزّلها على أندرويد "
+    "أو رابطاً آخر."
+)
+
+
+def _pinterest_pin_data(pin_id: str, is_canceled: CancelFn) -> dict:
+    """بيانات الدبوس من PinResource المجهول (المثبت 2026-12-19).
+
+    الترويسة X-Pinterest-PWS-Handler شرط عملي (بدونها 403). كل إعادة
+    توجيه داخل مضيفات بينترست فقط وفحص SSRF لكل قفزة (fetch_resource).
+    """
+    from urllib.parse import quote
+
+    payload = {"options": {"id": pin_id,
+                           "field_set_key": "unauth_react_main_pin"}}
+    api_url = ("https://www.pinterest.com/resource/PinResource/get/?data="
+               + quote(json.dumps(payload)))
+    pin_url = f"https://www.pinterest.com/pin/{pin_id}/"
+    res = fetch_resource(
+        api_url, parsers.is_pinterest_host, "بينترست",
+        referer=pin_url, accept="application/json",
+        is_canceled=is_canceled,
+        extra_headers={"X-Pinterest-PWS-Handler": "www/[username].js",
+                       "X-Requested-With": "XMLHttpRequest"},
+    )
+    if res.status == 404:
+        raise DefinitiveError(
+            "دبوس بينترست هذا غير موجود أو خاص/محذوف، فلا يمكن تحميله.")
+    if res.status in (401, 403):
+        raise UserError(
+            "بينترست رفض إعطاء بيانات هذا الدبوس للتحميل المباشر "
+            f"(HTTP {res.status})؛ قد يكون خاصاً أو محجوباً عن خوادم "
+            "التحميل. جرّب دبوساً عاماً آخر."
+        )
+    if res.status < 200 or res.status >= 300:
+        raise UserError(
+            f"بينترست رد بخطأ (HTTP {res.status}). حاول مرة أخرى بعد قليل.")
+    try:
+        body = json.loads(res.text)
+    except ValueError:
+        raise UserError("تعذر قراءة بيانات دبوس بينترست، حاول مرة أخرى بعد قليل.") \
+            from None
+    resource = body.get("resource_response") if isinstance(body, dict) else None
+    data = resource.get("data") if isinstance(resource, dict) else None
+    if not isinstance(data, dict) or not data:
+        raise DefinitiveError(
+            "دبوس بينترست هذا غير موجود أو خاص/محذوف، فلا يمكن تحميله.")
+    return data
+
+
+def _resolve_pinterest_pin_id(url: str, is_canceled: CancelFn) -> str:
+    pin_id = parsers.pinterest_pin_id(url)
+    if pin_id:
+        return pin_id
+    if parsers.is_pinterest_short_url(url):
+        try:
+            page = fetch_page(url, parsers.is_pinterest_host, "بينترست",
+                              user_agent=BROWSER_UA, is_canceled=is_canceled)
+        except RedirectBlockedError:
+            raise DefinitiveError(
+                "رابط pin.it هذا حوّل إلى خارج بينترست، فأوقفت التحميل "
+                "حفاظاً على الأمان. الصق رابط الدبوس نفسه."
+            ) from None
+        pin_id = parsers.pinterest_pin_id(page.final_url)
+        if pin_id:
+            return pin_id
+        raise DefinitiveError(_PINTEREST_BOARD_MSG)
+    raise DefinitiveError(_PINTEREST_BOARD_MSG)
+
+
+def resolve_pinterest(url: str, quality: str, is_canceled: CancelFn) -> Resolved:
+    pin_id = _resolve_pinterest_pin_id(url, is_canceled)
+    data = _pinterest_pin_data(pin_id, is_canceled)
+    parsed = parsers.parse_pinterest_pin(data)
+    stem = f"Pinterest-{pin_id}"
+    referer = f"https://www.pinterest.com/pin/{pin_id}/"
+    if parsed["kind"] == "video":
+        if parsed["video_candidates"]:
+            chosen = parsers.select_candidate(
+                parsed["video_candidates"], QUALITY_TIERS.get(quality, 0),
+                quality == "mp3",
+            )
+            assert chosen is not None
+            return Resolved(chosen, referer, stem, "بينترست",
+                            title=parsed["title"],
+                            duration=parsed["duration"],
+                            thumbnail=parsed["thumbnail"])
+        return Resolved(None, referer, stem, "بينترست",
+                        hls_url=parsed["hls_url"], title=parsed["title"],
+                        duration=parsed["duration"],
+                        thumbnail=parsed["thumbnail"])
+    if parsed["kind"] in ("image", "gallery"):
+        return Resolved(None, referer, stem, "بينترست",
+                        title=parsed["title"], kind=parsed["kind"],
+                        images=parsed["images"], note=parsed["note"])
+    if parsed["kind"] == "embed":
+        source = parsed["embed_domain"] or "موقع خارجي"
+        raise DefinitiveError(
+            f"هذا الدبوس فيديو مضمّن من {source} لا ملف على بينترست؛ "
+            "الصق رابط الفيديو الأصلي من مصدره لتحميله."
+        )
+    raise DefinitiveError(
+        "ما لقيت فيديو أو صورة قابلة للتحميل في دبوس بينترست هذا؛ "
+        "قد يكون خاصاً أو محذوفاً أو بلا وسائط عامة."
+    )
+
+
+def _reddit_post_data(post_id: str, is_canceled: CancelFn) -> dict:
+    """بيانات المنشور من .json المجهول؛ الحجب يُقال صراحة كما هو.
+
+    مراكز البيانات محجوبة عند ريديت غالباً (403 على .json وصفحة دخول
+    على old.reddit — مثبت 2026-12-19)، فالرسالة تسمي الحجب وتقترح
+    التطبيق بدل فشل غامض أو تجاوز لقيود العمر/الدخول.
+    """
+    api_url = f"https://www.reddit.com/comments/{post_id}.json?raw_json=1"
+    res = fetch_resource(
+        api_url, parsers.is_reddit_host, "ريديت",
+        referer=f"https://www.reddit.com/comments/{post_id}/",
+        accept="application/json", is_canceled=is_canceled,
+    )
+    if res.status == 404:
+        raise DefinitiveError(
+            "منشور ريديت هذا غير موجود أو خاص/محذوف، فلا يمكن تحميله.")
+    if res.status in (401, 403, 429) or "/login" in res.final_url:
+        raise DefinitiveError(_REDDIT_BLOCKED_MSG)
+    if res.status < 200 or res.status >= 300:
+        raise UserError(
+            f"ريديت رد بخطأ (HTTP {res.status}). حاول مرة أخرى بعد قليل.")
+    try:
+        payload = json.loads(res.text)
+    except ValueError:
+        # رد HTML (صفحة دخول/حجب) بدل JSON: حجب صريح لا خطأ غامض
+        raise DefinitiveError(_REDDIT_BLOCKED_MSG) from None
+    post = parsers.extract_reddit_post(payload)
+    if post is None:
+        raise DefinitiveError(
+            "ما لقيت منشور ريديت هذا؛ قد يكون محذوفاً أو خاصاً.")
+    return post
+
+
+def resolve_reddit(url: str, quality: str, is_canceled: CancelFn) -> Resolved:
+    video_id = parsers.reddit_video_id(url)
+    if video_id:
+        # رابط v.redd.it المباشر يرد حتى من مراكز البيانات: HLS بصوت
+        # منفصل يُدمج عبر yt-dlp، والجودات تختار المتغير المناسب.
+        return Resolved(
+            None, url, f"Reddit-{video_id}", "ريديت",
+            hls_url=f"https://v.redd.it/{video_id}/HLSPlaylist.m3u8",
+        )
+    if parsers.is_reddit_direct_image(url):
+        name = urlparse(url).path.rsplit("/", 1)[-1].rsplit(".", 1)[0]
+        return Resolved(
+            None, url, f"Reddit-{name or 'image'}", "ريديت", kind="image",
+            images=[parsers.Candidate(url, ext=parsers._image_ext(url))],
+        )
+    post_id = parsers.reddit_post_id(url)
+    if not post_id:
+        raise DefinitiveError(
+            "روابط ريديت المدعومة هي روابط المنشورات العامة "
+            "(مثل reddit.com/r/…/comments/…)، لا الحسابات أو المجتمعات."
+        )
+    parsed = parsers.parse_reddit_post(_reddit_post_data(post_id, is_canceled))
+    stem = f"Reddit-{post_id}"
+    referer = f"https://www.reddit.com/comments/{post_id}/"
+    if parsed["kind"] == "nsfw":
+        raise DefinitiveError(
+            "هذا المنشور مقيد بالعمر على ريديت، فلا يمكن تحميله دون "
+            "تسجيل دخول.")
+    if parsed["kind"] == "removed":
+        raise DefinitiveError(
+            "منشور ريديت هذا محذوف أو أزاله المشرفون، فلا يمكن تحميله.")
+    if parsed["kind"] == "video":
+        if parsed["hls_url"]:
+            return Resolved(None, referer, stem, "ريديت",
+                            hls_url=parsed["hls_url"],
+                            title=parsed["title"],
+                            duration=parsed["duration"],
+                            thumbnail=parsed["thumbnail"])
+        return Resolved(parsed["fallback"], referer, stem, "ريديت",
+                        title=parsed["title"], duration=parsed["duration"],
+                        note=("صوت هذا الفيديو منفصل عند ريديت ولم "
+                              "تتوفر قائمة دمج، فالملف قد يكون بلا صوت."))
+    if parsed["kind"] in ("image", "gallery"):
+        return Resolved(None, referer, stem, "ريديت",
+                        title=parsed["title"], kind=parsed["kind"],
+                        images=parsed["images"])
+    if parsed["kind"] == "link":
+        source = parsed["link_domain"] or "موقع خارجي"
+        raise DefinitiveError(
+            f"هذا المنشور رابط إلى {source} لا وسائط على ريديت؛ "
+            "الصق رابط المصدر نفسه إن أردت تحميله."
+        )
+    if parsed["kind"] == "text":
+        raise DefinitiveError(
+            "هذا المنشور نصي على ريديت ولا يحتوي فيديو أو صورة لتحميلها.")
+    raise DefinitiveError(
+        "ما لقيت فيديو أو صورة قابلة للتحميل في منشور ريديت هذا؛ "
+        "قد يكون خاصاً أو محذوفاً أو مقيداً."
+    )

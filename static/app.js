@@ -8,7 +8,8 @@ const $ = (id) => document.getElementById(id);
 const els = {
   url: $("url"), pasteBtn: $("pasteBtn"), platform: $("platform"),
   preview: $("preview"), thumb: $("previewThumb"), title: $("previewTitle"),
-  duration: $("previewDuration"), size: $("previewSize"), previewNote: $("previewNote"),
+  duration: $("previewDuration"), size: $("previewSize"), previewKind: $("previewKind"),
+  previewNote: $("previewNote"), qualityFieldset: $("qualityFieldset"),
   downloadBtn: $("downloadBtn"), queueBtn: $("queueBtn"),
   queueCard: $("queueCard"), queueList: $("queueList"),
   historyCard: $("historyCard"), historyList: $("historyList"),
@@ -30,6 +31,8 @@ const PLATFORMS = [
   [/^(www\.|m\.|k\.)?kwai\.com$|^kw\.ai$|^s\.kw\.ai$|^(www\.)?kwai-video\.com$/, "كواي"],
   [/(^|\.)vimeo\.com$/, "فيميو"],
   [/(^|\.)dailymotion\.com$|^dai\.ly$/, "ديلي موشن"],
+  [/(^|\.)pinterest\.[a-z.]+$|^pin\.it$/, "بينترست"],
+  [/(^|\.)reddit\.com$|(^|\.)redd\.it$/, "ريديت"],
 ];
 const QUALITY_LABELS = { best: "أفضل جودة", "1080": "1080", "720": "720", "360": "360", mp3: "MP3 صوت" };
 const LS = { quality: "nazzilha.quality", shareAuto: "nazzilha.shareAuto", history: "nazzilha.history.v1" };
@@ -127,11 +130,21 @@ els.shareAutoToggle.addEventListener("change", () => {
 let previewSeq = 0;
 let previewTimer = null;
 let lastPreview = null; // {url, platform, title, thumbnail, approx_size}
+function kindLabel(kind, count) {
+  if (kind === "gallery") return "ألبوم صور: " + (count || "") + " صور — بيتنزّل كملف ZIP واحد";
+  if (kind === "image") return "صورة بأعلى دقة";
+  return "";
+}
+function setQualityEnabled(enabled) {
+  if (els.qualityFieldset) els.qualityFieldset.disabled = !enabled;
+}
 function clearPreview() {
   els.preview.hidden = true;
   els.thumb.hidden = true; els.thumb.removeAttribute("src");
   els.title.hidden = true; els.duration.hidden = true; els.size.hidden = true;
+  els.previewKind.hidden = true;
   els.previewNote.hidden = true;
+  setQualityEnabled(true);
 }
 function onUrlChanged() {
   const urls = extractUrls(els.url.value);
@@ -154,7 +167,8 @@ async function loadPreview(url) {
     const d = await postJson("/api/preview", { url });
     if (seq !== previewSeq) return;
     lastPreview = { url, platform: d.platform || null, title: d.title || null,
-                    thumbnail: d.thumbnail || null, approx_size: d.approx_size ?? null };
+                    thumbnail: d.thumbnail || null, approx_size: d.approx_size ?? null,
+                    kind: d.kind || "video", count: d.count || 1 };
     els.previewNote.hidden = true;
     const dur = fmtDuration(d.duration), siz = fmtSize(d.approx_size, true);
     if (d.thumbnail) { els.thumb.src = d.thumbnail; els.thumb.hidden = false; }
@@ -162,8 +176,12 @@ async function loadPreview(url) {
     els.title.textContent = d.title || ""; els.title.hidden = !d.title;
     els.duration.textContent = dur; els.duration.hidden = !dur;
     els.size.textContent = siz; els.size.hidden = !siz;
+    const klabel = kindLabel(d.kind, d.count);
+    els.previewKind.textContent = klabel; els.previewKind.hidden = !klabel;
+    /* الصور بأعلى دقة دائماً: لا جودة ولا MP3 لها */
+    setQualityEnabled(!(d.kind === "image" || d.kind === "gallery"));
     if (d.platform) { els.platform.hidden = false; els.platform.textContent = "المنصة: " + d.platform; }
-    els.preview.hidden = !(d.thumbnail || d.title || dur || siz);
+    els.preview.hidden = !(d.thumbnail || d.title || dur || siz || klabel);
   } catch (e) {
     if (seq !== previewSeq) return;
     lastPreview = null;
@@ -229,10 +247,19 @@ document.addEventListener("visibilitychange", () => {
 });
 
 /* ---------- السجل المحلي: مفضلة وفرز وبحث (مساواة بالتطبيق) ---------- */
+const AUDIO_EXT = /\.(mp3|m4a|opus|aac|ogg|wav)$/i;
+const IMAGE_EXT = /\.(jpg|jpeg|png|webp|gif)$/i;
+function historyKind(item) {
+  /* ترحيل السجلات القديمة بلا kind: من الامتداد (gif صورة، zip ألبوم) */
+  if (item.kind === "image" || item.kind === "gallery") return item.kind;
+  if (/\.zip$/i.test(item.filename || "")) return "gallery";
+  if (IMAGE_EXT.test(item.filename || "")) return "image";
+  return "video";
+}
 function normalizeHistoryItem(item) {
-  /* ترحيل: سجلات قديمة بلا حقل مفضلة تصبح غير مفضلة دون فقدان أي حقل */
+  /* ترحيل: سجلات قديمة بلا مفضلة/نوع تُستكمل دون فقدان أي حقل */
   if (!item || typeof item !== "object") return null;
-  return { ...item, favorite: item.favorite === true };
+  return { ...item, favorite: item.favorite === true, kind: historyKind(item) };
 }
 function loadHistory() {
   const h = lsGet(LS.history, []);
@@ -246,9 +273,13 @@ function addHistory(entry) {
   saveHistory(h);
   renderHistory();
 }
-const AUDIO_EXT = /\.(mp3|m4a|opus|aac|ogg|wav)$/i;
 function isAudioItem(item) {
-  return item.quality === "mp3" || AUDIO_EXT.test(item.filename || "");
+  return historyKind(item) === "video"
+    && (item.quality === "mp3" || AUDIO_EXT.test(item.filename || ""));
+}
+function isImageItem(item) {
+  const kind = historyKind(item);
+  return kind === "image" || kind === "gallery";
 }
 function normalizeSearch(text) {
   return String(text || "").toLowerCase()
@@ -257,8 +288,9 @@ function normalizeSearch(text) {
     .trim();
 }
 function historyMatches(item, filter, query) {
-  if (filter === "video" && isAudioItem(item)) return false;
+  if (filter === "video" && (isAudioItem(item) || isImageItem(item))) return false;
   if (filter === "audio" && !isAudioItem(item)) return false;
+  if (filter === "image" && !isImageItem(item)) return false;
   if (filter === "favorites" && !item.favorite) return false;
   const q = normalizeSearch(query);
   if (!q) return true;
@@ -268,8 +300,9 @@ function historyMatches(item, filter, query) {
 function historyCounts(h) {
   return {
     all: h.length,
-    video: h.filter((i) => !isAudioItem(i)).length,
+    video: h.filter((i) => !isAudioItem(i) && !isImageItem(i)).length,
     audio: h.filter(isAudioItem).length,
+    image: h.filter(isImageItem).length,
     favorites: h.filter((i) => i.favorite).length,
   };
 }
@@ -288,6 +321,7 @@ const EMPTY_STATES = {
   all: "لسا ما في تنزيلات بالسجل 🌙 نزّل أول فيديو وبيظهر هون.",
   video: "ما في فيديوهات بالسجل بعد.",
   audio: "ما في صوتيات بالسجل بعد — جرّب جودة MP3.",
+  image: "ما في صور بالسجل بعد — جرّب رابط صورة من إنستغرام أو بينترست أو ريديت.",
   favorites: "ما في مفضلة بعد ♥ كبس القلب على أي بطاقة بالسجل.",
 };
 function renderHistory() {
@@ -317,7 +351,9 @@ function renderHistory() {
     } else {
       const ph = document.createElement("div");
       ph.className = "thumb-placeholder";
-      ph.textContent = isAudioItem(item) ? "♪" : "▶";
+      ph.textContent = isAudioItem(item) ? "♪"
+        : historyKind(item) === "gallery" ? "▦"
+        : isImageItem(item) ? "▣" : "▶";
       card.appendChild(ph);
     }
     const body = document.createElement("div");
@@ -327,7 +363,11 @@ function renderHistory() {
     name.textContent = item.filename || item.title || "فيديو";
     const meta = document.createElement("p");
     meta.className = "history-meta";
-    meta.textContent = [item.platform, QUALITY_LABELS[item.quality] || item.quality,
+    const kindText = historyKind(item) === "gallery"
+      ? "ألبوم صور" + (item.count ? " (" + item.count + ")" : "") + " • ZIP"
+      : historyKind(item) === "image" ? "صورة بأعلى دقة"
+      : QUALITY_LABELS[item.quality] || item.quality;
+    meta.textContent = [item.platform, kindText,
       fmtSize(item.size, false).replace("الحجم: ", ""), fmtDate(item.at)]
       .filter(Boolean).join(" • ");
     body.append(name, meta);
@@ -407,7 +447,7 @@ function notifyDone(filename) {
   if (!("Notification" in window) || Notification.permission !== "granted") return;
   if (document.visibilityState === "visible") return; // المستخدم شايف الصفحة أصلاً
   try {
-    new Notification("نزّلها 🌙 جهز الفيديو", {
+    new Notification("نزّلها 🌙 جهز الملف", {
       body: filename || "الملف جاهز للتنزيل",
       icon: "icons/icon-192.png",
       tag: "nazzilha-done",
@@ -444,7 +484,8 @@ async function fetchPreviewFor(item) {
   try {
     const d = await postJson("/api/preview", { url: item.url });
     item.preview = { platform: d.platform || null, title: d.title || null,
-                     thumbnail: d.thumbnail || null, approx_size: d.approx_size ?? null };
+                     thumbnail: d.thumbnail || null, approx_size: d.approx_size ?? null,
+                     kind: d.kind || "video", count: d.count || 1 };
     renderQueue();
   } catch { /* المعاينة اختيارية */ }
 }
@@ -477,7 +518,8 @@ function renderQueue() {
     meta.className = "queue-meta";
     const u = validUrl(item.url);
     meta.textContent = [pv.platform || (u && platformName(u)) || "رابط عام",
-      QUALITY_LABELS[item.quality] || item.quality, statusLabel(item),
+      kindLabel(item.kind || pv.kind, item.count || pv.count)
+        || QUALITY_LABELS[item.quality] || item.quality, statusLabel(item),
       item.status === "running" ? Math.round(item.progress) + "٪" : "",
       item.size ? fmtSize(item.size, false).replace("الحجم: ", "") : ""]
       .filter(Boolean).join(" • ");
@@ -580,7 +622,14 @@ async function runItem(item) {
       item.progress = 100;
       item.filename = d.filename || null;
       item.size = d.size ?? null;
+      item.kind = d.kind || (item.preview && item.preview.kind) || "video";
+      item.count = d.count || (item.preview && item.preview.count) || 1;
       item.message = d.message || "جهز! اضغط زر التنزيل 👇";
+      if (item.kind === "gallery") {
+        item.message += " على آيفون: احفظ ZIP في «الملفات» وفكّ ضغطه هناك بنقرة.";
+      } else if (item.kind === "image") {
+        item.message += " على آيفون: افتح الصورة ثم المشاركة ← «حفظ الصورة» إن ظهرت.";
+      }
       renderQueue();
       const pv = item.preview || {};
       addHistory({
@@ -588,6 +637,7 @@ async function runItem(item) {
         thumbnail: pv.thumbnail || null,
         platform: pv.platform || platformName(validUrl(item.url) || new URL(item.url)),
         quality: item.quality, size: item.size, at: Date.now(),
+        kind: item.kind, count: item.count,
       });
       notifyDone(item.filename);
       if (!item.autoTried) {

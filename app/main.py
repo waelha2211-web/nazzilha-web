@@ -20,6 +20,7 @@ import shutil
 import threading
 import time
 import uuid
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -75,6 +76,8 @@ class Job:
     message: str = "في قائمة الانتظار…"
     filename: str | None = None
     size: int | None = None
+    kind: str = "video"  # video|image|gallery (للسجل والواجهة)
+    count: int = 1
     error: str | None = None
     file_path: Path | None = None
     dir_path: Path | None = None
@@ -240,7 +243,139 @@ def _native_download(job: Job, resolved: native.Resolved, deadline: float) -> tu
 
     output, note = _process_watermark(
         job, resolved.platform, raw, deadline, resolved.username)
-    return output, clean_filename(resolved.stem, "mp4"), note
+    return output, clean_filename(resolved.stem, "mp4"), \
+        " ".join(part for part in (note, resolved.note) if part)
+
+
+def _convert_image(source: Path, dest: Path) -> tuple[Path, str]:
+    """تحويل صورة إلى JPEG إن أمكن بأمان؛ GIF المتحرك يبقى كما هو.
+
+    يعيد (الملف، الامتداد). فشل التحويل يسلّم الأصلي بامتداده الحقيقي
+    من فحص المحتوى لا من الرابط، فلا ملف باسم مضلّل.
+    """
+    from PIL import Image
+
+    try:
+        with Image.open(source) as img:
+            fmt = (img.format or "").lower()
+            if fmt == "gif":
+                return source, "gif"
+            if fmt == "jpeg":
+                return source, "jpg"  # الأصل كما هو، بلا إعادة ترميز
+            if fmt not in ("jpeg", "png", "webp"):
+                raise UserError("صيغة صورة غير مدعومة.")
+            img.load()
+            if img.mode in ("RGBA", "LA", "P"):
+                background = Image.new("RGB", img.size, (255, 255, 255))
+                rgba = img.convert("RGBA")
+                background.paste(rgba, mask=rgba.split()[3])
+                img = background
+            elif img.mode != "RGB":
+                img = img.convert("RGB")
+            img.save(dest, "JPEG", quality=92)
+        if dest.is_file() and dest.stat().st_size > 0:
+            return dest, "jpg"
+    except UserError:
+        raise
+    except Exception:  # noqa: BLE001 - أصل غير قابل للتحويل يُسلَّم كما هو
+        pass
+    # الأصلي كما هو بامتداده من ترويسة المحتوى
+    try:
+        with Image.open(source) as img:
+            fmt = (img.format or "").lower()
+    except Exception:  # noqa: BLE001
+        raise UserError("الملف الواصل ليس صورة صالحة، حاول مرة أخرى.") from None
+    ext = {"jpeg": "jpg", "png": "png", "webp": "webp", "gif": "gif"}.get(fmt)
+    if not ext:
+        raise UserError("الملف الواصل ليس صورة مدعومة، حاول مرة أخرى.")
+    return source, ext
+
+
+def _image_download(
+    job: Job, resolved: native.Resolved, deadline: float,
+) -> tuple[Path, str, str]:
+    """صورة مفردة بأعلى دقة، أو ألبوم كامل ZIP واحد بأسماء مرقمة.
+
+    كل صور الكاروسيل/المعرض بالترتيب (قرار وائل: كل الصور). فشل صورة
+    من ألبوم لا يُسقط الباقي: يُسلَّم ما نجح مع ملاحظة صريحة بالعدد.
+    الإلغاء بين الصور فعلي. الجودة/MP3 لا معنى لهما للصور فيُتجاهلان.
+    """
+    assert job.dir_path is not None
+    images = resolved.images
+    if not images:
+        raise UserError("ما لقيت صوراً قابلة للتحميل في هذا المنشور.")
+    job.kind = "gallery" if len(images) > 1 else "image"
+    job.count = len(images)
+    if len(images) == 1:
+        cand = images[0]
+        dims = f" ({cand.width}×{cand.height})" if cand.width and cand.height else ""
+        _set_progress(job, 2, f"لقيت الصورة{dims} بأعلى دقة. جارٍ التحميل…")
+        raw = job.dir_path / "image-raw"
+        native.download_image(
+            cand, resolved.referer, raw, resolved.platform,
+            lambda p, m: _set_progress(job, p, m),
+            job.cancel_event.is_set, deadline,
+        )
+        _set_progress(job, 99, "جارٍ تجهيز الصورة…")
+        output, ext = _convert_image(raw, job.dir_path / "image.jpg")
+        return output, clean_filename(resolved.stem, ext, "nazzilha-image"), resolved.note
+
+    _set_progress(job, 2, f"لقيت ألبوماً من {len(images)} صور. جارٍ تحميلها كلها…")
+    converted: list[tuple[int, Path, str]] = []
+    failed = 0
+    for index, cand in enumerate(images, start=1):
+        if job.cancel_event.is_set():
+            raise CanceledError()
+        base = (index - 1) * 100.0 / len(images)
+        span = 100.0 / len(images)
+        _set_progress(job, base, f"جارٍ تحميل الصورة {index} من {len(images)}…")
+        raw = job.dir_path / f"image-{index}-raw"
+        try:
+            native.download_image(
+                cand, resolved.referer, raw, resolved.platform,
+                lambda p, m, b=base, sp=span: _set_progress(
+                    job, b + sp * p / 100.0, m),
+                job.cancel_event.is_set, deadline,
+            )
+            output, ext = _convert_image(
+                raw, job.dir_path / f"image-{index}.jpg")
+        except CanceledError:
+            raise
+        except UserError:
+            failed += 1
+            raw.unlink(missing_ok=True)
+            continue
+        converted.append((index, output, ext))
+    if not converted:
+        raise UserError(
+            f"تعذر تحميل صور الألبوم من {resolved.platform}، حاول مرة أخرى بعد قليل.")
+    if job.cancel_event.is_set():
+        raise CanceledError()
+    _set_progress(job, 99, "جارٍ ضغط الألبوم في ملف ZIP واحد…")
+    archive = job.dir_path / "album.zip"
+    with zipfile.ZipFile(archive, "w", zipfile.ZIP_STORED) as zf:
+        for seq, (_index, path, ext) in enumerate(converted, start=1):
+            zf.write(path, arcname=f"{resolved.stem}-{seq}.{ext}")
+    job.count = len(converted)
+    note = resolved.note
+    if failed:
+        partial = (f"نزّلنا {len(converted)} من {len(images)} صور؛ "
+                   f"{failed} تعذر تحميلها هذه المرة.")
+        note = f"{note} {partial}".strip()
+    elif not note:
+        note = f"تم تحميل الألبوم كاملاً: {len(converted)} صور في ملف ZIP واحد."
+    return archive, clean_filename(resolved.stem, "zip", "nazzilha-album"), note
+
+
+def _resolved_download(
+    job: Job, resolved: native.Resolved, deadline: float,
+) -> tuple[Path, str, str]:
+    """توجيه نتيجة أصلية بحسب نوعها: صورة/ألبوم أو HLS أو MP4 مباشر."""
+    if resolved.kind in ("image", "gallery"):
+        return _image_download(job, resolved, deadline)
+    if resolved.hls_url:
+        return _hls_download(job, resolved, deadline)
+    return _native_download(job, resolved, deadline)
 
 
 def _hls_download(
@@ -342,7 +477,7 @@ def _run_job(job: Job) -> None:
                     raise
                 resolved = None  # ريلز رفضه الزاحف: جرّب yt-dlp قبل إعلان الحجب
             if resolved is not None:
-                output, filename, note = _native_download(job, resolved, deadline)
+                output, filename, note = _resolved_download(job, resolved, deadline)
             else:
                 _set_progress(job, 2, "عم جرّب طريقة تانية…")
                 try:
@@ -455,6 +590,47 @@ def _run_job(job: Job) -> None:
                     title or f"Likee-{parsers.likee_video_id(url) or 'video'}",
                     output.suffix.lstrip(".") or "mp4",
                 )
+        elif parsers.is_pinterest_url(url):
+            try:
+                resolved = native.resolve_pinterest(
+                    url, quality, job.cancel_event.is_set)
+                output, filename, note = _resolved_download(
+                    job, resolved, deadline)
+            except (CanceledError, DefinitiveError):
+                raise
+            except UserError as exc:
+                # فشل أصلي غير حاسم: محرك yt-dlp احتياطاً، وإلا رسالة
+                # بينترست الصريحة نفسها
+                pin_id = parsers.pinterest_pin_id(url)
+                output, filename, note = _fallback_ytdlp(
+                    job, url, deadline, exc.message,
+                    f"Pinterest-{pin_id or 'pin'}",
+                )
+        elif parsers.is_pinterest_host(_hostname(url)):
+            raise DefinitiveError(
+                "هذا رابط لوحة أو حساب بينترست، لا دبوس محدد. افتح "
+                "الدبوس نفسه والصق رابطه (مثل pinterest.com/pin/…)."
+            )
+        elif parsers.is_reddit_url(url):
+            try:
+                resolved = native.resolve_reddit(
+                    url, quality, job.cancel_event.is_set)
+                output, filename, note = _resolved_download(
+                    job, resolved, deadline)
+            except (CanceledError, DefinitiveError):
+                raise
+            except UserError as exc:
+                post_id = parsers.reddit_post_id(url)
+                output, filename, note = _fallback_ytdlp(
+                    job, url, deadline, exc.message,
+                    f"Reddit-{post_id or 'post'}",
+                )
+        elif parsers.is_reddit_host(_hostname(url)):
+            raise DefinitiveError(
+                "روابط ريديت المدعومة هي روابط المنشورات العامة "
+                "(مثل reddit.com/r/…/comments/…)، لا الحسابات أو "
+                "المجتمعات."
+            )
         elif parsers.is_kwai_url(url):
             try:
                 resolved = native.resolve_kwai(url, job.cancel_event.is_set)
@@ -527,8 +703,8 @@ def _run_job(job: Job) -> None:
             )
         elif parsers.is_instagram_host(_hostname(url)):
             raise DefinitiveError(
-                "روابط إنستغرام المدعومة هي الريلز ومنشورات الفيديو العامة، "
-                "لا صفحات الحسابات أو القصص."
+                "روابط إنستغرام المدعومة هي الريلز ومنشورات الفيديو "
+                "والصور والألبومات العامة، لا صفحات الحسابات أو القصص."
             )
         elif parsers.is_threads_host(_hostname(url)):
             raise DefinitiveError(
@@ -551,7 +727,7 @@ def _run_job(job: Job) -> None:
             raise UserError("انتهى التحميل دون ملف ناتج، حاول مرة أخرى.")
         if output.stat().st_size > SETTINGS.max_file_bytes:
             raise UserError(
-                f"حجم الفيديو أكبر من الحد المسموح "
+                f"حجم الملف أكبر من الحد المسموح "
                 f"({SETTINGS.max_file_bytes // (1024*1024)}MB)، جرّب جودة أدنى."
             )
         # إبقاء الملف النهائي وحده في مجلد المهمة
@@ -623,6 +799,17 @@ def _preview_sync(url: str) -> dict:
     if parsers.is_kwai_url(url) or parsers.is_vimeo_url(url) \
             or parsers.is_dailymotion_url(url):
         return native.native_preview(url)
+    if parsers.is_pinterest_url(url) or parsers.is_reddit_url(url):
+        return native.native_preview(url)
+    if parsers.is_pinterest_host(_hostname(url)):
+        raise DefinitiveError(
+            "هذا رابط لوحة أو حساب بينترست، لا دبوس محدد. الصق رابط "
+            "الدبوس نفسه."
+        )
+    if parsers.is_reddit_host(_hostname(url)):
+        raise DefinitiveError(
+            "روابط ريديت المدعومة هي روابط المنشورات العامة."
+        )
     if parsers.is_kwai_host(_hostname(url)):
         raise DefinitiveError(
             "روابط كواي المدعومة هي روابط الفيديو العامة، لا الحسابات "
@@ -647,7 +834,8 @@ def _preview_sync(url: str) -> dict:
         )
     if parsers.is_instagram_host(_hostname(url)):
         raise DefinitiveError(
-            "روابط إنستغرام المدعومة هي الريلز ومنشورات الفيديو العامة."
+            "روابط إنستغرام المدعومة هي الريلز ومنشورات الفيديو "
+            "والصور والألبومات العامة."
         )
     if parsers.is_threads_host(_hostname(url)):
         raise DefinitiveError("روابط ثريدز المدعومة هي منشورات الفيديو العامة.")
@@ -696,6 +884,8 @@ async def job_status(job_id: str):
         "message": job.message,
         "filename": job.filename,
         "size": job.size,
+        "kind": job.kind,
+        "count": job.count,
         "error": job.error,
     }
 

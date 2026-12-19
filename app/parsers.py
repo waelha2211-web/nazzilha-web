@@ -18,6 +18,7 @@ class Candidate:
     url: str
     width: int = 0
     height: int = 0
+    ext: str = ""  # امتداد الصورة إن عُرف (jpg/png/webp/gif)
 
     @property
     def effective_size(self) -> int:
@@ -1188,3 +1189,624 @@ def parse_html_title(html: str | None) -> str | None:
     if not m:
         return None
     return html_lib.unescape(m.group(1)).strip() or None
+
+
+# --------------------------------------------------------------- Pinterest
+
+# نطاقات بينترست القطرية المعروفة (كما في مستخرج yt-dlp) + pin.it القصير.
+_PINTEREST_TLDS = (
+    "com", "fr", "de", "ch", "jp", "cl", "ca", "it", "co.uk", "nz", "ru",
+    "com.au", "at", "pt", "co.kr", "es", "com.mx", "dk", "ph", "th",
+    "com.uy", "co", "nl", "info", "kr", "ie", "vn", "com.vn", "ec", "mx",
+    "in", "pe", "co.at", "hu", "co.in", "co.nz", "id", "com.ec", "com.py",
+    "tw", "be", "uk", "com.bo", "com.pe",
+)
+_PIN_ID_RE = re.compile(r"^\d{5,25}$")
+_IMAGE_EXTS = ("jpg", "jpeg", "png", "webp", "gif")
+
+
+def is_pinterest_host(host: str | None) -> bool:
+    h = (host or "").lower()
+    if h == "pin.it":
+        return True
+    return any(
+        h == f"pinterest.{tld}" or h.endswith(f".pinterest.{tld}")
+        for tld in _PINTEREST_TLDS
+    )
+
+
+def is_pinterest_short_url(url: str) -> bool:
+    """رابط pin.it القصير: يُتتبَّع داخل مضيفات بينترست فقط."""
+    if urlparse(url).scheme != "https" or _host(url) != "pin.it":
+        return False
+    parts = _path_parts(url)
+    return len(parts) == 1 and bool(re.match(r"^[A-Za-z0-9_-]{4,64}$", parts[0]))
+
+
+def pinterest_pin_id(url: str) -> str | None:
+    """معرّف الدبوس من /pin/<id>/ أو /pin/<slug>--<id>/."""
+    if not is_pinterest_host(_host(url)) or _host(url) == "pin.it":
+        return None
+    parts = _path_parts(url)
+    if len(parts) >= 2 and parts[0] == "pin":
+        tail = parts[1].rsplit("--", 1)[-1]
+        if _PIN_ID_RE.match(tail):
+            return tail
+    return None
+
+
+def is_pinterest_url(url: str) -> bool:
+    return (urlparse(url).scheme == "https"
+            and (pinterest_pin_id(url) is not None
+                 or is_pinterest_short_url(url)))
+
+
+def _pinimg_host(host: str) -> bool:
+    return host == "pinimg.com" or host.endswith(".pinimg.com")
+
+
+def is_allowed_pinterest_media(url: str) -> bool:
+    """فقط https MP4 على *.pinimg.com (CDN بينترست المثبت)."""
+    parsed = urlparse(url)
+    return (
+        parsed.scheme == "https"
+        and _pinimg_host((parsed.hostname or "").lower())
+        and (parsed.path or "").lower().endswith(".mp4")
+    )
+
+
+def is_allowed_pinterest_hls(url: str) -> bool:
+    parsed = urlparse(url)
+    return (
+        parsed.scheme == "https"
+        and _pinimg_host((parsed.hostname or "").lower())
+        and ".m3u8" in (parsed.path or "").lower()
+    )
+
+
+def is_allowed_pinterest_image(url: str) -> bool:
+    parsed = urlparse(url)
+    path = (parsed.path or "").lower()
+    return (
+        parsed.scheme == "https"
+        and _pinimg_host((parsed.hostname or "").lower())
+        and any(path.endswith("." + ext) for ext in _IMAGE_EXTS)
+    )
+
+
+def _image_ext(url: str) -> str:
+    path = (urlparse(url).path or "").lower()
+    for ext in _IMAGE_EXTS:
+        if path.endswith("." + ext):
+            return "jpg" if ext == "jpeg" else ext
+    return ""
+
+
+def _pinterest_best_image(images: object) -> Candidate | None:
+    """أكبر صورة من قاموس images (orig أولاً إن وُجدت وصالحت)."""
+    if not isinstance(images, dict):
+        return None
+    ordered = [images.get("orig")] + list(images.values())
+    best: Candidate | None = None
+    for entry in ordered:
+        if not isinstance(entry, dict):
+            continue
+        url = entry.get("url")
+        if not isinstance(url, str) or not is_allowed_pinterest_image(url):
+            continue
+        width = entry.get("width")
+        height = entry.get("height")
+        cand = Candidate(
+            url,
+            int(width) if isinstance(width, (int, float)) else 0,
+            int(height) if isinstance(height, (int, float)) else 0,
+            _image_ext(url),
+        )
+        if entry is images.get("orig"):
+            return cand
+        if best is None or cand.width * cand.height > best.width * best.height:
+            best = cand
+    return best
+
+
+def _pinterest_video_list(video_list: object) -> tuple[list[Candidate], str | None, float | None]:
+    """(مرشحو MP4، رابط HLS، المدة بالثواني) من video_list بينترست."""
+    candidates: list[Candidate] = []
+    hls_url = None
+    duration = None
+    if not isinstance(video_list, dict):
+        return candidates, hls_url, duration
+    seen: set[str] = set()
+    for format_id, entry in video_list.items():
+        if not isinstance(entry, dict):
+            continue
+        url = entry.get("url")
+        if not isinstance(url, str) or url in seen:
+            continue
+        raw_duration = entry.get("duration")
+        if isinstance(raw_duration, (int, float)) and raw_duration > 0:
+            duration = float(raw_duration) / 1000.0
+        if is_allowed_pinterest_media(url):
+            seen.add(url)
+            width, height = entry.get("width"), entry.get("height")
+            candidates.append(Candidate(
+                url,
+                int(width) if isinstance(width, (int, float)) else 0,
+                int(height) if isinstance(height, (int, float)) else 0,
+            ))
+        elif hls_url is None and is_allowed_pinterest_hls(url):
+            hls_url = url
+    return candidates, hls_url, duration
+
+
+def parse_pinterest_pin(data: object) -> dict:
+    """تحليل بيانات دبوس بينترست (PinResource) دون اختراع.
+
+    يعيد: kind (video|image|gallery|embed|none)، title، thumbnail،
+    duration، video_candidates، hls_url، images (مرشحو صور مرتبة)،
+    embed_domain، note (ملاحظة صدق للمختلط/القصصي).
+    دبوس القصة/الفكرة (story_pin_data): تُجمع وسائط كتله كلها؛ صور
+    فقط = ألبوم، فيديو وحيد = فيديو، مختلط = الصور مع ملاحظة صريحة
+    (أو أول فيديو إن لم توجد صور). الكاروسيل (carousel_data) كل صوره.
+    """
+    out: dict = {
+        "kind": "none", "title": None, "thumbnail": None, "duration": None,
+        "video_candidates": [], "hls_url": None, "images": [],
+        "embed_domain": None, "note": "",
+    }
+    if not isinstance(data, dict):
+        return out
+    for key in ("title", "grid_title"):
+        value = data.get(key)
+        if isinstance(value, str) and value.strip():
+            out["title"] = value.strip()
+            break
+    cover = _pinterest_best_image(data.get("images"))
+    if cover is not None:
+        out["thumbnail"] = cover.url
+
+    embed = data.get("embed")
+    domain = str(data.get("domain") or "")
+    if isinstance(embed, dict) and isinstance(embed.get("src"), str) \
+            and domain.lower() != "uploaded by user":
+        out["kind"] = "embed"
+        out["embed_domain"] = _host(embed["src"]) or domain or None
+        return out
+
+    videos = data.get("videos")
+    video_list = videos.get("video_list") if isinstance(videos, dict) else None
+    candidates, hls_url, duration = _pinterest_video_list(video_list)
+    if candidates or hls_url:
+        out.update(kind="video", video_candidates=candidates,
+                   hls_url=hls_url, duration=duration)
+        return out
+
+    # كاروسيل بينترست: كل خاناته بالترتيب، إزالة المكرر بالمسار
+    carousel = data.get("carousel_data")
+    slots = carousel.get("carousel_slots") if isinstance(carousel, dict) else None
+    if isinstance(slots, list) and slots:
+        images: list[Candidate] = []
+        seen_paths: set[str] = set()
+        for slot in slots:
+            if not isinstance(slot, dict):
+                continue
+            cand = _pinterest_best_image(slot.get("images"))
+            if cand is None:
+                continue
+            path = urlparse(cand.url).path or cand.url
+            if path in seen_paths:
+                continue
+            seen_paths.add(path)
+            images.append(cand)
+        if images:
+            out.update(kind="gallery" if len(images) > 1 else "image",
+                       images=images)
+            return out
+
+    # دبوس قصة/فكرة: وسائط كل الصفحات والكتل
+    story = data.get("story_pin_data")
+    pages = story.get("pages") if isinstance(story, dict) else None
+    if isinstance(pages, list) and pages:
+        images = []
+        seen_paths = set()
+        story_videos: list[Candidate] = []
+        story_hls = None
+        story_duration = None
+        for page in pages:
+            blocks = page.get("blocks") if isinstance(page, dict) else None
+            if not isinstance(blocks, list):
+                continue
+            for block in blocks:
+                if not isinstance(block, dict):
+                    continue
+                block_video = block.get("video")
+                block_list = (block_video.get("video_list")
+                              if isinstance(block_video, dict) else None)
+                cands, hls, dur = _pinterest_video_list(block_list)
+                story_videos.extend(cands)
+                story_hls = story_hls or hls
+                story_duration = story_duration or dur
+                block_image = block.get("image")
+                cand = _pinterest_best_image(
+                    block_image.get("images")
+                    if isinstance(block_image, dict) else None)
+                if cand is not None:
+                    path = urlparse(cand.url).path or cand.url
+                    if path not in seen_paths:
+                        seen_paths.add(path)
+                        images.append(cand)
+        if images and (story_videos or story_hls):
+            out.update(
+                kind="gallery" if len(images) > 1 else "image",
+                images=images,
+                note=("هذا دبوس قصة/فكرة مختلط (صور وفيديو)؛ نزّلنا "
+                      "الصور كلها، والفيديو داخله لم يُضمَّن."),
+            )
+            return out
+        if images:
+            out.update(kind="gallery" if len(images) > 1 else "image",
+                       images=images)
+            return out
+        if story_videos or story_hls:
+            out.update(kind="video", video_candidates=story_videos,
+                       hls_url=story_hls, duration=story_duration)
+            return out
+
+    if cover is not None:
+        out.update(kind="image", images=[cover])
+    return out
+
+
+# --------------------------------------------------------------- Reddit
+
+def is_reddit_host(host: str | None) -> bool:
+    h = (host or "").lower()
+    return (
+        h == "reddit.com" or h.endswith(".reddit.com")
+        or h in ("redd.it", "v.redd.it", "i.redd.it", "preview.redd.it",
+                 "external-preview.redd.it")
+    )
+
+
+def reddit_post_id(url: str) -> str | None:
+    """معرّف المنشور من /r/<sub>/comments/<id> أو /comments/<id> أو redd.it/<id>."""
+    host = _host(url)
+    if not is_reddit_host(host) or host in ("v.redd.it", "i.redd.it",
+                                            "preview.redd.it",
+                                            "external-preview.redd.it"):
+        return None
+    parts = _path_parts(url)
+    if host == "redd.it":
+        if len(parts) == 1 and re.match(r"^[A-Za-z0-9]{4,16}$", parts[0]):
+            return parts[0]
+        return None
+    for i in range(len(parts) - 1):
+        if parts[i] == "comments" and re.match(r"^[A-Za-z0-9]{4,16}$", parts[i + 1]):
+            return parts[i + 1]
+    return None
+
+
+def reddit_video_id(url: str) -> str | None:
+    """معرّف v.redd.it المباشر إن كان الرابط نفسه رابط فيديو ريديت."""
+    if _host(url) != "v.redd.it":
+        return None
+    parts = _path_parts(url)
+    if parts and re.match(r"^[A-Za-z0-9]{4,32}$", parts[0]):
+        return parts[0]
+    return None
+
+
+def is_reddit_direct_image(url: str) -> bool:
+    return _host(url) == "i.redd.it" and is_allowed_reddit_image(url)
+
+
+def is_reddit_url(url: str) -> bool:
+    if urlparse(url).scheme != "https":
+        return False
+    return (reddit_post_id(url) is not None
+            or reddit_video_id(url) is not None
+            or is_reddit_direct_image(url))
+
+
+def is_allowed_reddit_media(url: str) -> bool:
+    """فقط https MP4 على v.redd.it بعينه."""
+    parsed = urlparse(url)
+    return (
+        parsed.scheme == "https"
+        and (parsed.hostname or "").lower() == "v.redd.it"
+        and (parsed.path or "").lower().endswith(".mp4")
+    )
+
+
+def is_allowed_reddit_hls(url: str) -> bool:
+    parsed = urlparse(url)
+    return (
+        parsed.scheme == "https"
+        and (parsed.hostname or "").lower() == "v.redd.it"
+        and ".m3u8" in (parsed.path or "").lower()
+    )
+
+
+def is_allowed_reddit_image(url: str) -> bool:
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    path = (parsed.path or "").lower()
+    return (
+        parsed.scheme == "https"
+        and host in ("i.redd.it", "preview.redd.it",
+                     "external-preview.redd.it")
+        and any(path.endswith("." + ext) for ext in _IMAGE_EXTS)
+    )
+
+
+def _reddit_gallery_images(post: dict) -> list[Candidate]:
+    """صور المعرض بترتيب gallery_data من media_metadata (الأصلية s)."""
+    gallery = post.get("gallery_data")
+    items = gallery.get("items") if isinstance(gallery, dict) else None
+    metadata = post.get("media_metadata")
+    if not isinstance(items, list) or not isinstance(metadata, dict):
+        return []
+    images: list[Candidate] = []
+    seen: set[str] = set()
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        media_id = item.get("media_id")
+        entry = metadata.get(media_id) if isinstance(media_id, str) else None
+        if not isinstance(entry, dict) or entry.get("status") not in (None, "valid"):
+            continue
+        source = entry.get("s")
+        if not isinstance(source, dict):
+            continue
+        url = source.get("u") or source.get("gif")
+        if not isinstance(url, str):
+            continue
+        url = html_lib.unescape(url)
+        if not is_allowed_reddit_image(url):
+            continue
+        path = urlparse(url).path or url
+        if path in seen:
+            continue
+        seen.add(path)
+        width, height = source.get("x"), source.get("y")
+        images.append(Candidate(
+            url,
+            int(width) if isinstance(width, (int, float)) else 0,
+            int(height) if isinstance(height, (int, float)) else 0,
+            _image_ext(url),
+        ))
+    return images
+
+
+def parse_reddit_post(post: object) -> dict:
+    """تحليل منشور ريديت (من .json) دون اختراع ودون تجاوز قيود العمر.
+
+    يعيد: kind (video|image|gallery|link|text|nsfw|removed|none)،
+    title، thumbnail، duration، hls_url، fallback (مرشح MP4)، images،
+    link_domain. المنشور المعاد نشره (crosspost) يُحلَّل من أصله.
+    """
+    out: dict = {
+        "kind": "none", "title": None, "thumbnail": None, "duration": None,
+        "hls_url": None, "fallback": None, "images": [], "link_domain": None,
+    }
+    if not isinstance(post, dict):
+        return out
+    parents = post.get("crosspost_parent_list")
+    if isinstance(parents, list) and parents and isinstance(parents[0], dict):
+        merged = dict(parents[0])
+        if post.get("title"):
+            merged["title"] = post["title"]
+        return parse_reddit_post(merged)
+    title = post.get("title")
+    if isinstance(title, str) and title.strip():
+        out["title"] = title.strip()
+    thumb = post.get("thumbnail")
+    if isinstance(thumb, str) and is_allowed_reddit_image(thumb):
+        out["thumbnail"] = thumb
+    if post.get("over_18"):
+        out["kind"] = "nsfw"
+        return out
+    if post.get("removed_by_category") or post.get("author") == "[deleted]":
+        out["kind"] = "removed"
+        return out
+
+    for media_key in ("secure_media", "media"):
+        media = post.get(media_key)
+        reddit_video = media.get("reddit_video") if isinstance(media, dict) else None
+        if isinstance(reddit_video, dict):
+            hls = reddit_video.get("hls_url")
+            fallback = reddit_video.get("fallback_url")
+            duration = reddit_video.get("duration")
+            if isinstance(duration, (int, float)) and duration > 0:
+                out["duration"] = float(duration)
+            if isinstance(hls, str) and is_allowed_reddit_hls(hls):
+                out["hls_url"] = hls
+            if isinstance(fallback, str) and is_allowed_reddit_media(fallback):
+                width, height = reddit_video.get("width"), reddit_video.get("height")
+                out["fallback"] = Candidate(
+                    fallback,
+                    int(width) if isinstance(width, (int, float)) else 0,
+                    int(height) if isinstance(height, (int, float)) else 0,
+                )
+            if out["hls_url"] or out["fallback"]:
+                out["kind"] = "video"
+                return out
+
+    images = _reddit_gallery_images(post)
+    if images:
+        out.update(kind="gallery" if len(images) > 1 else "image",
+                   images=images)
+        if out["thumbnail"] is None:
+            out["thumbnail"] = images[0].url
+        return out
+
+    dest = post.get("url_overridden_by_dest") or post.get("url")
+    if isinstance(dest, str) and dest:
+        if is_allowed_reddit_image(dest):
+            out.update(kind="image", images=[Candidate(dest, ext=_image_ext(dest))])
+            if out["thumbnail"] is None:
+                out["thumbnail"] = dest
+            return out
+        video_id = reddit_video_id(dest)
+        if video_id:
+            out.update(kind="video",
+                       hls_url=f"https://v.redd.it/{video_id}/HLSPlaylist.m3u8")
+            return out
+        if not post.get("is_self"):
+            out.update(kind="link", link_domain=_host(dest) or None)
+            return out
+    if post.get("is_self"):
+        out["kind"] = "text"
+    return out
+
+
+def extract_reddit_post(payload: object) -> dict | None:
+    """أول منشور من رد .json (قائمة [منشور، تعليقات] أو Listing)."""
+    def from_listing(node: object) -> dict | None:
+        if isinstance(node, dict):
+            data = node.get("data")
+            if isinstance(data, dict):
+                children = data.get("children")
+                if isinstance(children, list):
+                    for child in children:
+                        if isinstance(child, dict) \
+                                and isinstance(child.get("data"), dict) \
+                                and child.get("kind") == "t3":
+                            return child["data"]
+                if node.get("kind") == "t3":
+                    return data
+        return None
+
+    if isinstance(payload, list):
+        for node in payload:
+            found = from_listing(node)
+            if found is not None:
+                return found
+        return None
+    return from_listing(payload)
+
+
+# ------------------------------------------------- Instagram photo posts
+
+def is_allowed_cdn_image(url: str) -> bool:
+    """فقط https صورة على cdninstagram/fbcdn، دون static/rsrc placeholder."""
+    parsed = urlparse(url)
+    if parsed.scheme != "https":
+        return False
+    host = (parsed.hostname or "").lower()
+    cdn = (
+        host == "cdninstagram.com" or host.endswith(".cdninstagram.com")
+        or host == "fbcdn.net" or host.endswith(".fbcdn.net")
+    )
+    if not cdn or host == "static.cdninstagram.com":
+        return False
+    path = (parsed.path or "").lower()
+    if "rsrc.php" in path:
+        return False
+    return any(path.endswith("." + ext) for ext in _IMAGE_EXTS)
+
+
+def _largest_image_candidate(array_json: str) -> Candidate | None:
+    """أكبر مرشح صورة من مصفوفة candidates داخل image_versions2."""
+    best: Candidate | None = None
+    i = 0
+    while i < len(array_json):
+        open_at = array_json.find("{", i)
+        if open_at < 0:
+            break
+        close = _matching_bracket(array_json, open_at, "{", "}")
+        if close < 0:
+            break
+        obj = array_json[open_at:close + 1]
+        i = close + 1
+        raw = _string_field(obj, "url")
+        if raw is None:
+            continue
+        url = unescape_json(raw)
+        if not is_allowed_cdn_image(url):
+            continue
+        width_m = _WIDTH_RE.search(obj)
+        height_m = _HEIGHT_RE.search(obj)
+        cand = Candidate(
+            url,
+            int(width_m.group(1)) if width_m else 0,
+            int(height_m.group(1)) if height_m else 0,
+            _image_ext(url),
+        )
+        if best is None or cand.width * cand.height > best.width * best.height:
+            best = cand
+    return best
+
+
+def _image_versions2_candidate(html: str, start: int = 0) -> Candidate | None:
+    """أكبر صورة من أول image_versions2 بعد الموضع start."""
+    key = html.find('"image_versions2"', start)
+    if key < 0:
+        return None
+    cand_key = html.find('"candidates"', key)
+    if cand_key < 0 or cand_key - key > 256:
+        return None
+    open_at = html.find("[", cand_key)
+    if open_at < 0:
+        return None
+    close = _matching_bracket(html, open_at, "[", "]")
+    if close < 0:
+        return None
+    return _largest_image_candidate(html[open_at:close + 1])
+
+
+def parse_instagram_images(html: str | None) -> dict:
+    """صور منشور إنستغرام: كاروسيل كاملاً مرتباً أو صورة مفردة.
+
+    يعيد {"images": [...], "video_children": عدد أطفال الفيديو}.
+    الكاروسيل يُقرأ من carousel_media فقط (غلاف المنشور المكرر خارجها
+    لا يُحسب)، وكل طفل بأكبر مرشحيه، والمكرر بالمسار يُحذف. المنشور
+    المختلط يظهر بعدد أطفال فيديو >0 مع الصور — الصدق على المستدعي.
+    بلا كاروسيل: أول image_versions2، وإلا og:image احتياطاً أصغر.
+    """
+    out: dict = {"images": [], "video_children": 0}
+    if not html:
+        return out
+    key = html.find('"carousel_media"')
+    if key >= 0:
+        open_at = html.find("[", key)
+        if open_at >= 0:
+            close = _matching_bracket(html, open_at, "[", "]")
+            if close >= 0:
+                array = html[open_at:close + 1]
+                images: list[Candidate] = []
+                seen_paths: set[str] = set()
+                video_children = 0
+                i = 0
+                while i < len(array):
+                    child_open = array.find("{", i)
+                    if child_open < 0:
+                        break
+                    child_close = _matching_bracket(array, child_open, "{", "}")
+                    if child_close < 0:
+                        break
+                    child = array[child_open:child_close + 1]
+                    i = child_close + 1
+                    if '"video_versions"' in child:
+                        video_children += 1
+                        continue
+                    cand = _image_versions2_candidate(child)
+                    if cand is None:
+                        continue
+                    path = urlparse(cand.url).path or cand.url
+                    if path in seen_paths:
+                        continue
+                    seen_paths.add(path)
+                    images.append(cand)
+                if images or video_children:
+                    out.update(images=images, video_children=video_children)
+                    return out
+    single = _image_versions2_candidate(html)
+    if single is not None:
+        out["images"] = [single]
+        return out
+    og = parse_og_tag(html, "og:image")
+    if og and is_allowed_cdn_image(unescape_json(og)):
+        url = unescape_json(og)
+        out["images"] = [Candidate(url, ext=_image_ext(url))]
+    return out

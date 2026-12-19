@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>نزّلها — تحميل الفيديو بسهولة</title>
-<meta name="description" content="نزّلها: الصق رابط الفيديو ونزّله على هاتفك بجودة تختارها أو صوت MP3.">
+<meta name="description" content="نزّلها: الصق رابط الفيديو أو الصورة ونزّله على هاتفك بجودة تختارها أو صوت MP3، وألبومات الصور كملف ZIP واحد.">
 <meta name="theme-color" content="#07102e">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
@@ -22,19 +22,20 @@
   <header class="hero">
     <img class="logo" src="icons/icon-192.png" alt="أيقونة نزّلها" width="96" height="96">
     <h1>نزّلها</h1>
-    <p class="tagline">الصق رابط الفيديو… وخليه عندك على الهاتف 🌙</p>
+    <p class="tagline">الصق رابط الفيديو أو الصورة… وخليه عندك على الهاتف 🌙</p>
   </header>
 
   <nav class="topnav" aria-label="أقسام نزّلها">
     <button type="button" class="nav-pill is-active" data-nav="homeSection">الرئيسية</button>
     <button type="button" class="nav-pill" data-nav="historyCard">السجل</button>
     <button type="button" class="nav-pill" data-nav="historyCard" data-nav-filter="favorites">المفضلة ♥</button>
+    <button type="button" class="nav-pill" data-nav="historyCard" data-nav-filter="image">الصور</button>
     <button type="button" class="nav-pill" data-nav="settingsCard">الإعدادات</button>
     <button type="button" class="nav-pill" data-nav="aboutCard">حول</button>
   </nav>
 
   <section class="card" id="homeSection" aria-label="تحميل فيديو">
-    <label class="field-label" for="url">رابط الفيديو (أو روابط، كل رابط بسطر)</label>
+    <label class="field-label" for="url">رابط الفيديو أو الصورة (أو روابط، كل رابط بسطر)</label>
     <div class="url-row">
       <textarea id="url" rows="2" inputmode="url" autocomplete="off" autocapitalize="off"
              spellcheck="false" dir="ltr" placeholder="https://…"></textarea>
@@ -49,12 +50,13 @@
         <p class="preview-meta">
           <span id="previewDuration" hidden></span>
           <span id="previewSize" hidden></span>
+          <span id="previewKind" hidden></span>
         </p>
       </div>
     </div>
     <p id="previewNote" class="note" hidden></p>
 
-    <fieldset class="quality">
+    <fieldset class="quality" id="qualityFieldset">
       <legend>الجودة</legend>
       <div class="pills" id="qualityPills">
         <label><input type="radio" name="quality" value="best" checked><span>أفضل جودة</span></label>
@@ -77,7 +79,9 @@
     <p class="note">تُنفّذ الروابط واحداً تلو الآخر. على آيفون قد يحجب سفاري التنزيلات
       التلقائية المتعددة، فلكل ملف جاهز زر تنزيل يدوي واضح — نزّله قبل انتهاء
       صلاحيته على الخادم (نحو 15 دقيقة). إذا فتح الملف بالمتصفح، اضغط زر المشاركة
-      ثم «حفظ في الملفات»، أو من التنزيلات اختر «حفظ الفيديو» ليصل إلى الصور إن ظهر الخيار.</p>
+      ثم «حفظ في الملفات»، أو من التنزيلات اختر «حفظ الفيديو» ليصل إلى الصور إن ظهر الخيار.
+      للصورة: افتحها ثم المشاركة ← «حفظ الصورة» إن ظهرت. ألبوم الصور يصلك ملف
+      ZIP واحداً بكل الصور مرقمة؛ احفظه في «الملفات» وفكّ ضغطه هناك بنقرة.</p>
   </section>
 
   <section class="card" id="historyCard" aria-label="سجل التنزيلات">
@@ -89,6 +93,7 @@
       <button type="button" class="filter-pill is-active" data-filter="all">الكل <span class="count" data-count="all"></span></button>
       <button type="button" class="filter-pill" data-filter="video">فيديوهات <span class="count" data-count="video"></span></button>
       <button type="button" class="filter-pill" data-filter="audio">صوتيات <span class="count" data-count="audio"></span></button>
+      <button type="button" class="filter-pill" data-filter="image">صور <span class="count" data-count="image"></span></button>
       <button type="button" class="filter-pill" data-filter="favorites">المفضلة ♥ <span class="count" data-count="favorites"></span></button>
     </div>
     <input id="historySearch" class="history-search" type="search" inputmode="search"
@@ -115,7 +120,7 @@
   <section class="card info" id="aboutCard" aria-label="حول نزّلها">
     <h2>حول «نزّلها» وكيف بتشتغل؟</h2>
     <ol>
-      <li>انسخ رابط الفيديو من التطبيق (مشاركة ← نسخ الرابط)، أو شاركه مباشرة إلى «نزّلها» المثبتة على أندرويد.</li>
+      <li>انسخ رابط الفيديو أو الصورة من التطبيق (مشاركة ← نسخ الرابط)، أو شاركه مباشرة إلى «نزّلها» المثبتة على أندرويد.</li>
       <li>الصقه هنا واختر الجودة، أو الصق روابط عدة كلٌّ بسطر لقائمة الانتظار.</li>
       <li>اضغط «نزّلها الآن» وانتظر حتى يجهز الملف.</li>
     </ol>
@@ -125,8 +130,16 @@
     <button id="installBtn" type="button" class="btn btn-ghost" hidden>تثبيت «نزّلها» على الهاتف</button>
     <h2>المنصات المدعومة</h2>
     <p>يوتيوب، تيك توك، فيسبوك، إنستغرام، إكس، ثريدز، سناب شات، لايكي،
-       كواي (Kwai)، ديلي موشن (Dailymotion)، وفيميو (Vimeo) — وبصدق:
-       بعض ريلز إنستغرام تحجبها المنصة نفسها عن التحميل، فإذا فشل ريلز معيّن جرّب غيره.
+       كواي (Kwai)، ديلي موشن (Dailymotion)، فيميو (Vimeo)،
+       بينترست (Pinterest) وريديت (Reddit) — وبصدق:
+       صور إنستغرام (صور إنستغرام المفردة وألبومات الكاروسيل كلها) وبينترست
+       وريديت تُنزَّل بأعلى دقة، والألبوم/المعرض كله يصلك ملف ZIP واحداً
+       بصور مرقمة بالترتيب، وبلا جودة/MP3 للصور. روابط لوحات وحسابات
+       بينترست لا تكفي — الصق رابط الدبوس نفسه (أو pin.it). ريديت يحجب
+       خوادم التحميل غالباً، فإذا ظهرت رسالة «Reddit يحجب خادم الويب
+       حالياً» جرّب تطبيق نزّلها على أندرويد؛ المنشورات النصية وروابط
+       المواقع الخارجية والمقيدة بالعمر لا تُنزَّل. بعض ريلز إنستغرام
+       تحجبها المنصة نفسها عن التحميل، فإذا فشل ريلز معيّن جرّب غيره.
        الفيديوهات الخاصة أو المحمية بكلمة سر أو التي تحتاج تسجيل دخول لا تعمل،
        ورابط لايكي العام الذي يفتح التطبيق فقط (onelink بلا فيديو محدد) لا يكفي —
        الصق رابط الفيديو نفسه. كواي يعطي نسخة واحدة بجودتها الأصلية، وفيميو
