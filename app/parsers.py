@@ -457,6 +457,10 @@ def kwai_video_id(url: str) -> str | None:
     if len(parts) == 2 and parts[0] in ("video", "photo") \
             and _KWAI_ID_RE.match(parts[1]):
         return parts[1]
+    # m.kwai.com/photo/<user_id>/<photo_id> (وجهة الرابط القصير)
+    if len(parts) == 3 and parts[0] == "photo" \
+            and _KWAI_ID_RE.match(parts[2]):
+        return parts[2]
     return None
 
 
@@ -520,14 +524,83 @@ _KWAI_MP4_RE = re.compile(
 )
 
 
-def parse_kwai_video(html: str | None) -> Candidate | None:
-    """MP4 المضمّن في صفحة كواي (لا og:video عادة؛ الرابط داخل JSON الصفحة).
+_KWAI_PLAYER_RE = re.compile(r"<a-video-player\b[^>]*>", re.IGNORECASE)
+_KWAI_ATTR_RE = {
+    name: re.compile(name + r'="([^"]*)"')
+    for name in ("photo-id", "src", "poster")
+}
+_KWAI_STRUCTURED_RE = re.compile(r'photo_id_str\s*:\s*\\?"(\d{5,25})')
+_KWAI_GENERIC_TITLES = ("kwai-nuxt-pwa-pc", "Make Everyone Shine")
 
-    أول MP4 صالح على CDN كواي هو الفيديو (في العينة المثبتة تكرر الرابط
-    نفسه مرتين ولم يوجد غيره). og:video إن وُجد وصالح يسبق.
+
+def _kwai_slides(html: str) -> list[dict]:
+    """شرائح صفحة سطح المكتب: [{id, src, poster}] بترتيب الصفحة."""
+    slides = []
+    for tag in _KWAI_PLAYER_RE.findall(html or ""):
+        found = {}
+        for name, pattern in _KWAI_ATTR_RE.items():
+            m = pattern.search(tag)
+            found[name] = html_lib.unescape(m.group(1)) if m else None
+        if found["photo-id"] and found["src"]:
+            slides.append({"id": found["photo-id"], "src": found["src"],
+                           "poster": found["poster"]})
+    return slides
+
+
+def _kwai_structured(html: str) -> list[tuple[str, int]]:
+    """[(photo_id, offset)] من كائنات الخلاصة المضمّنة."""
+    return [(m.group(1), m.start())
+            for m in _KWAI_STRUCTURED_RE.finditer(html or "")]
+
+
+def kwai_related_only(html: str | None, target_id: str | None) -> bool:
+    """الصفحة خلاصة مقترحات فقط: الفيديو المطلوب غير معروض لهذا
+    الاتصال (مقيد بمنطقة غالباً)؛ لا يُستبدل بمقترح أبداً."""
+    if not html or not target_id:
+        return False
+    slides = _kwai_slides(html)
+    if slides:
+        return all(slide["id"] != target_id for slide in slides)
+    objects = _kwai_structured(html)
+    return bool(objects) and all(pid != target_id for pid, _ in objects)
+
+
+def parse_kwai_video(html: str | None,
+                     target_id: str | None = None) -> Candidate | None:
+    """MP4 الفيديو المطلوب من صفحة كواي.
+
+    صفحة سطح المكتب (مثبت 2026-12-20) تضمّن خلاصة: الشريحة الأولى
+    هي الفيديو المطلوب (photo-id/photo_id_str + main_mv_urls) وبعدها
+    مقترحات؛ وإن لم يُعرض الفيديو لمنطقة الاتصال كانت الخلاصة
+    مقترحات فقط، فالاختيار بمطابقة المعرّف حصراً ولا يؤخذ أول MP4.
+    صفحة بلا شرائح منظمة (شكل الجوال الأقدم): og:video ثم أول MP4
+    صالح على CDN كواي.
     """
     if not html:
         return None
+    slides = _kwai_slides(html)
+    if slides:
+        for slide in slides:
+            if target_id is None or slide["id"] == target_id:
+                url = unescape_json(slide["src"])
+                return Candidate(url) if is_allowed_kwai_media(url) else None
+        return None
+    objects = _kwai_structured(html)
+    if objects:
+        text = html_lib.unescape(html).replace("\\/", "/")
+        for pid, offset in objects:
+            if target_id is not None and pid != target_id:
+                continue
+            window = text[offset:offset + 8000]
+            key = window.find("main_mv_urls")
+            if key >= 0:
+                m = _KWAI_MP4_RE.search(window, key)
+                if m and is_allowed_kwai_media(m.group(0)):
+                    return Candidate(m.group(0).rstrip(").,;"))
+            if target_id is not None:
+                return None
+        if target_id is not None:
+            return None
     for prop in ("og:video:secure_url", "og:video:url", "og:video"):
         raw = parse_og_tag(html, prop)
         if raw and is_allowed_kwai_media(unescape_json(raw)):
@@ -546,10 +619,47 @@ def parse_kwai_video(html: str | None) -> Candidate | None:
     return None
 
 
-def parse_kwai_thumbnail(html: str | None) -> str | None:
-    raw = parse_og_tag(html, "og:image") if html else None
+def parse_kwai_thumbnail(html: str | None,
+                         target_id: str | None = None) -> str | None:
+    """مصغّر الفيديو المطلوب: poster شريحته، وإلا og:image."""
+    if not html:
+        return None
+    slides = _kwai_slides(html)
+    if slides:
+        for slide in slides:
+            if target_id is None or slide["id"] == target_id:
+                poster = slide["poster"]
+                return poster if poster and \
+                    is_allowed_kwai_thumbnail(poster) else None
+        return None
+    raw = parse_og_tag(html, "og:image")
     if raw and is_allowed_kwai_thumbnail(raw):
         return raw
+    return None
+
+
+def parse_kwai_title(html: str | None,
+                     target_id: str | None = None) -> str | None:
+    """عنوان الفيديو المطلوب: caption المنظم، وإلا og:title غير العام."""
+    if not html or kwai_related_only(html, target_id):
+        return None
+    if target_id:
+        for pid, offset in _kwai_structured(html):
+            if pid != target_id:
+                continue
+            window = html[max(0, offset - 4000):offset]
+            m = None
+            for m in re.finditer(r'caption\s*:\s*"((?:[^"\\]|\\.)*)"',
+                                 window):
+                pass
+            if m:
+                caption = unescape_json(m.group(1)).strip()
+                if caption:
+                    return caption
+            break
+    title = parse_og_tag(html, "og:title")
+    if title and title.strip() not in _KWAI_GENERIC_TITLES:
+        return title.strip()
     return None
 
 

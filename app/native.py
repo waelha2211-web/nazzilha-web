@@ -812,30 +812,55 @@ _KWAI_NO_VIDEO = (
     "بثاً مباشراً أو محتوى خاصاً/محذوفاً؛ الصق رابط فيديو كواي عام "
     "(مثل kwai.com/@user/video/…)."
 )
+_KWAI_RELATED_ONLY = (
+    "كواي ما عرض هالفيديو من اتصال الخادم (قد يكون مقيداً بمنطقة "
+    "أو غير متاح حالياً)، فما قدرنا ننزّله من الويب. جرّبه بتطبيق "
+    "«نزّلها» على هاتفك، أو رابط فيديو كواي عاماً آخر."
+)
+# صفحة سطح المكتب تضمّن الفيديو المطلوب أول شريحة خلاصة؛ صفحة
+# الجوال قشرة بلا MP4 لبعض الفيديوهات (مثبت 2026-12-20).
+_DESKTOP_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+)
 
 
-def _fetch_kwai_page(url: str, is_canceled: CancelFn) -> Page:
+def _fetch_kwai_page(url: str, is_canceled: CancelFn,
+                     user_agent: str = _DESKTOP_UA) -> Page:
     canonical = parsers.kwai_canonical_url(url)
     if not canonical:
         raise UserError("رابط كواي هذا غير مدعوم؛ الصق رابط فيديو عام من كواي.")
     try:
         return fetch_page(canonical, parsers.is_kwai_host, "كواي",
-                          user_agent=BROWSER_UA, is_canceled=is_canceled)
+                          user_agent=user_agent, is_canceled=is_canceled)
     except RedirectBlockedError:
         # رابط قصير حوّل خارج كواي (متجر/تطبيق): لا فيديو محدداً فيه
         raise DefinitiveError(_KWAI_NO_VIDEO) from None
 
 
 def resolve_kwai(url: str, is_canceled: CancelFn) -> Resolved:
-    """كواي: MP4 مضمّن في صفحة الفيديو (نسخة واحدة كما يعطيها كواي)."""
-    page = _fetch_kwai_page(url, is_canceled)
-    candidate = parsers.parse_kwai_video(page.html)
-    if candidate is None:
-        raise DefinitiveError(_KWAI_NO_VIDEO)
-    video_id = parsers.kwai_video_id(page.final_url) \
-        or parsers.kwai_video_id(url)
-    return Resolved(candidate, page.final_url,
-                    f"Kwai-{video_id or 'video'}", "كواي")
+    """كواي: MP4 الفيديو المطلوب بمطابقة معرّفه (نسخة واحدة).
+
+    سطح المكتب أولاً ثم الجوال؛ خلاصة مقترحات فقط تعني أن الفيديو
+    غير معروض لمنطقة الاتصال، فلا يُنزَّل مقترح مكانه أبداً.
+    """
+    related_only = False
+    for user_agent in (_DESKTOP_UA, BROWSER_UA):
+        page = _fetch_kwai_page(url, is_canceled, user_agent)
+        video_id = parsers.kwai_video_id(page.final_url) \
+            or parsers.kwai_video_id(url)
+        candidate = parsers.parse_kwai_video(page.html, video_id)
+        if candidate is not None:
+            return Resolved(
+                candidate, page.final_url,
+                f"Kwai-{video_id or 'video'}", "كواي",
+                title=parsers.parse_kwai_title(page.html, video_id),
+                thumbnail=parsers.parse_kwai_thumbnail(page.html, video_id),
+            )
+        if parsers.kwai_related_only(page.html, video_id):
+            related_only = True
+    raise DefinitiveError(
+        _KWAI_RELATED_ONLY if related_only else _KWAI_NO_VIDEO)
 
 
 _BLOCK_MESSAGES = {
@@ -1031,14 +1056,11 @@ def native_preview(url: str) -> dict:
             "count": len(resolved.images) if resolved.images else 1,
         }
     if parsers.is_kwai_url(url):
-        page = _fetch_kwai_page(url, lambda: False)
-        if parsers.parse_kwai_video(page.html) is None:
-            raise DefinitiveError(_KWAI_NO_VIDEO)
+        resolved = resolve_kwai(url, lambda: False)
         return {
             "platform": "كواي",
-            "title": (parsers.parse_og_tag(page.html, "og:title")
-                      or parsers.parse_html_title(page.html)),
-            "thumbnail": parsers.parse_kwai_thumbnail(page.html),
+            "title": resolved.title,
+            "thumbnail": resolved.thumbnail,
             "duration": None,
             "approx_size": None,
         }
