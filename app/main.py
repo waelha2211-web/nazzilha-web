@@ -938,10 +938,12 @@ async def healthz():
 
 
 def _preview_sync(url: str) -> dict:
-    url = validate_public_url(url)
-    definitive = _platform_definitive(url)
+    # الحاسم قبل فحص DNS: مضيف ميت (Veoh) لا يحوّل الرسالة الصريحة
+    # إلى «تعذر التأكد أن المضيف عام»؛ لا جلب يحدث هنا أصلاً.
+    definitive = _platform_definitive((url or "").strip())
     if definitive:
         raise DefinitiveError(definitive)
+    url = validate_public_url(url)
     if parsers.is_bilibili_url(url) or parsers.is_tumblr_url(url):
         try:
             return native.native_preview(url)
@@ -1022,6 +1024,9 @@ async def preview(body: PreviewRequest, request: Request):
 @app.post("/api/jobs")
 async def create_job(body: JobRequest, request: Request):
     job_limiter.check(client_ip(request, SETTINGS.trust_proxy))
+    definitive = _platform_definitive((body.url or "").strip())
+    if definitive:
+        raise DefinitiveError(definitive)
     url = await run_in_threadpool(validate_public_url, body.url)
     with _jobs_lock:
         queued = sum(1 for j in _jobs.values() if j.status == "queued")
