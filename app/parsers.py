@@ -10,7 +10,7 @@ from __future__ import annotations
 import html as html_lib
 import re
 from dataclasses import dataclass
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 
 @dataclass
@@ -2245,3 +2245,325 @@ def instagram_guest_require_login(status: int, data, text: str = "") -> bool:
             return True
     lowered = (text or "").lower()
     return "require_login" in lowered or "login_required" in lowered
+
+
+# --------------------------------------------------------------- Bilibili
+#
+# صفحة www.bilibili.com ترد 412 (حماية روبوتات) على yt-dlp من مراكز
+# البيانات (مثبت حياً 2026-12-25 محلياً وعلى Render)، فالمسار الأساسي
+# واجهة بيليبيلي العامة المجهولة (view + playurl بلا كوكيز/تسجيل دخول)
+# وyt-dlp احتياطاً عند فشل غير حاسم. الأنمي (bangumi) والدورات المدفوعة
+# (cheese) والبث والحسابات رسائل حاسمة سريعة، ومتعدد الأجزاء جزء واحد
+# فقط بحسب ?p= (الافتراضي الأول).
+
+_BILIBILI_PAGE_HOSTS = ("bilibili.com", "www.bilibili.com", "m.bilibili.com")
+_BILI_BV_RE = re.compile(r"^[Bb][Vv]([0-9A-Za-z]{10})$")
+_BILI_AV_RE = re.compile(r"^[Aa][Vv](\d{1,18})$")
+_B23_CODE_RE = re.compile(r"^[A-Za-z0-9]{4,32}$")
+
+
+def is_bilibili_host(host: str | None) -> bool:
+    """أي مضيف bilibili.com (لرسائل الروابط غير المدعومة أيضاً)."""
+    h = (host or "").lower()
+    return h == "bilibili.com" or h.endswith(".bilibili.com") or h == "b23.tv"
+
+
+def is_b23_host(host: str | None) -> bool:
+    return (host or "").lower() == "b23.tv"
+
+
+def bilibili_video_id(url: str) -> tuple[str, str] | None:
+    """('bvid', 'BV…') أو ('aid', '123') من /video/<id>، وإلا None."""
+    if _host(url) not in _BILIBILI_PAGE_HOSTS:
+        return None
+    parts = _path_parts(url)
+    if len(parts) != 2 or parts[0] != "video":
+        return None
+    m = _BILI_BV_RE.match(parts[1])
+    if m:
+        return ("bvid", "BV" + m.group(1))
+    m = _BILI_AV_RE.match(parts[1])
+    if m:
+        return ("aid", m.group(1))
+    return None
+
+
+def bilibili_part(url: str) -> int:
+    """رقم الجزء من ?p= (1 افتراضياً؛ غير الصالح يُتجاهل لا يُخمَّن)."""
+    try:
+        raw = parse_qs(urlparse(url).query).get("p", [""])[-1]
+    except ValueError:
+        return 1
+    if raw.isdigit():
+        part = int(raw)
+        if 1 <= part <= 1000:
+            return part
+    return 1
+
+
+def bilibili_kind(url: str) -> str | None:
+    """'video'/'short'/'bangumi'/'cheese'/'live'/'other' أو None لغير بيليبيلي."""
+    host = _host(url)
+    if not is_bilibili_host(host):
+        return None
+    if urlparse(url).scheme != "https":
+        return "other"
+    if host == "b23.tv":
+        parts = _path_parts(url)
+        if len(parts) == 1 and _B23_CODE_RE.match(parts[0]):
+            return "short"
+        return "other"
+    if host == "live.bilibili.com":
+        return "live"
+    parts = _path_parts(url)
+    if bilibili_video_id(url) is not None:
+        return "video"
+    if parts and parts[0] == "bangumi":
+        return "bangumi"
+    if parts and parts[0] in ("cheese", "course"):
+        return "cheese"
+    return "other"
+
+
+def is_bilibili_url(url: str) -> bool:
+    return bilibili_kind(url) in ("video", "short")
+
+
+def bilibili_canonical_url(url: str) -> str | None:
+    """رابط www نظيف بلا تتبّع، مع ?p= إن كان أكبر من 1."""
+    found = bilibili_video_id(url)
+    if not found or urlparse(url).scheme != "https":
+        return None
+    kind, video_id = found
+    shown = video_id if kind == "bvid" else "av" + video_id
+    part = bilibili_part(url)
+    suffix = f"?p={part}" if part > 1 else ""
+    return f"https://www.bilibili.com/video/{shown}{suffix}"
+
+
+def is_allowed_bilibili_media(url: str) -> bool:
+    """https MP4 من CDN بيليبيلي المثبت فقط (bilivideo أو مرآة Akamai)."""
+    parsed = urlparse(url)
+    if parsed.scheme != "https":
+        return False
+    host = (parsed.hostname or "").lower()
+    cdn = (
+        host.endswith(".bilivideo.com") or host.endswith(".bilivideo.cn")
+        or bool(re.match(r"^upos-[a-z0-9-]+\.akamaized\.net$", host))
+    )
+    return cdn and (parsed.path or "").lower().endswith(".mp4")
+
+
+def is_allowed_bilibili_thumbnail(url: str) -> bool:
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    return parsed.scheme == "https" and (
+        host == "hdslb.com" or host.endswith(".hdslb.com"))
+
+
+# --------------------------------------------------------------- Tumblr
+#
+# yt-dlp يتلقى 403 من تمبلر (مثبت حياً 2026-12-25) وصفحة المدونة
+# الفرعية 403 أيضاً، لكن صفحة www.tumblr.com/<blog>/<id> بمتصفح سطح
+# مكتب تعرض og:video من *.media.tumblr.com للفيديو المستضاف عندها.
+# التضمين الخارجي (يوتيوب/ديلي موشن…) يُسمّى ولا يُنزَّل بصمت.
+
+_TUMBLR_RESERVED = ("www", "api", "embed", "static", "assets", "safe")
+_TUMBLR_BLOG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,31}$")
+_TUMBLR_ID_RE = re.compile(r"^\d{5,25}$")
+
+
+def is_tumblr_host(host: str | None) -> bool:
+    h = (host or "").lower()
+    return h == "tumblr.com" or h.endswith(".tumblr.com")
+
+
+def tumblr_post(url: str) -> tuple[str, str] | None:
+    """(المدونة، معرّف المنشور) من صيغ www والمدونة الفرعية، وإلا None."""
+    host = _host(url)
+    if not is_tumblr_host(host):
+        return None
+    parts = _path_parts(url)
+    if host in ("tumblr.com", "www.tumblr.com"):
+        if len(parts) >= 2 and _TUMBLR_BLOG_RE.match(parts[0]) \
+                and parts[0].lower() not in _TUMBLR_RESERVED \
+                and _TUMBLR_ID_RE.match(parts[1]):
+            return (parts[0].lower(), parts[1])
+        return None
+    blog = host[: -len(".tumblr.com")]
+    if blog in _TUMBLR_RESERVED or not _TUMBLR_BLOG_RE.match(blog):
+        return None
+    if len(parts) >= 2 and parts[0] in ("post", "video") \
+            and _TUMBLR_ID_RE.match(parts[1]):
+        return (blog, parts[1])
+    if len(parts) >= 1 and _TUMBLR_ID_RE.match(parts[0]):
+        return (blog, parts[0])
+    return None
+
+
+def is_tumblr_url(url: str) -> bool:
+    return urlparse(url).scheme == "https" and tumblr_post(url) is not None
+
+
+def tumblr_canonical_url(url: str) -> str | None:
+    found = tumblr_post(url)
+    if not found or urlparse(url).scheme != "https":
+        return None
+    blog, post_id = found
+    return f"https://www.tumblr.com/{blog}/{post_id}"
+
+
+def is_allowed_tumblr_media(url: str) -> bool:
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    return (
+        parsed.scheme == "https"
+        and (host == "media.tumblr.com" or host.endswith(".media.tumblr.com"))
+        and (parsed.path or "").lower().endswith(".mp4")
+    )
+
+
+def is_allowed_tumblr_thumbnail(url: str) -> bool:
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    return parsed.scheme == "https" and (
+        host == "media.tumblr.com" or host.endswith(".media.tumblr.com"))
+
+
+def parse_tumblr_page(html: str | None) -> dict:
+    """عنوان/مصغّر/مرشح فيديو مستضاف/رابط تضمين خارجي من og: فقط."""
+    out: dict = {"title": None, "thumbnail": None, "candidate": None,
+                 "external": None}
+    if not html:
+        return out
+    out["title"] = parse_og_tag(html, "og:title") or parse_html_title(html)
+    thumb = parse_og_tag(html, "og:image")
+    if thumb and is_allowed_tumblr_thumbnail(thumb):
+        out["thumbnail"] = thumb
+    video = parse_og_tag(html, "og:video") or parse_og_tag(html, "og:video:url")
+    if video and is_allowed_tumblr_media(video):
+        width = parse_og_tag(html, "og:video:width") or ""
+        height = parse_og_tag(html, "og:video:height") or ""
+        out["candidate"] = Candidate(
+            video,
+            int(width) if width.isdigit() else 0,
+            int(height) if height.isdigit() else 0,
+        )
+    elif video and video.startswith("https://"):
+        # تضمين خارجي: يُحفظ مضيفه فقط لتسميته في الرسالة، لا الرابط كاملاً
+        out["external"] = _host(video) or None
+    return out
+
+
+# ------------------------------------------- TED / LinkedIn / 9GAG (yt-dlp)
+
+def is_ted_host(host: str | None) -> bool:
+    h = (host or "").lower()
+    return h == "ted.com" or h.endswith(".ted.com")
+
+
+def ted_kind(url: str) -> str | None:
+    """'talk'/'series'/'playlist'/'other' أو None لغير TED."""
+    host = _host(url)
+    if not is_ted_host(host):
+        return None
+    if urlparse(url).scheme != "https":
+        return "other"
+    parts = _path_parts(url)
+    if host in ("embed.ted.com", "embed-ssl.ted.com"):
+        return "talk" if len(parts) >= 2 and parts[0] == "talks" else "other"
+    if host not in ("ted.com", "www.ted.com") or not parts:
+        return "other"
+    if parts[0] == "talks" and len(parts) >= 2:
+        return "talk"
+    if parts[0] == "series":
+        return "series"
+    if parts[0] == "playlists":
+        return "playlist"
+    return "other"
+
+
+def is_ted_url(url: str) -> bool:
+    return ted_kind(url) == "talk"
+
+
+def is_linkedin_host(host: str | None) -> bool:
+    h = (host or "").lower()
+    return h == "linkedin.com" or h.endswith(".linkedin.com")
+
+
+def linkedin_kind(url: str) -> str | None:
+    """'post'/'learning'/'event'/'other' أو None لغير لينكدإن."""
+    host = _host(url)
+    if not is_linkedin_host(host):
+        return None
+    if urlparse(url).scheme != "https" or host not in ("linkedin.com", "www.linkedin.com"):
+        return "other"
+    parts = _path_parts(url)
+    if not parts:
+        return "other"
+    if parts[0] == "posts" and len(parts) >= 2:
+        return "post"
+    if parts[0] == "feed" and len(parts) >= 3 and parts[1] == "update" \
+            and parts[2].startswith("urn:li:activity:"):
+        return "post"
+    if parts[0] == "learning":
+        return "learning"
+    if parts[0] == "events":
+        return "event"
+    return "other"
+
+
+def is_linkedin_url(url: str) -> bool:
+    return linkedin_kind(url) == "post"
+
+
+def is_9gag_host(host: str | None) -> bool:
+    h = (host or "").lower()
+    return h == "9gag.com" or h.endswith(".9gag.com")
+
+
+_9GAG_ID_RE = re.compile(r"^[A-Za-z0-9]{5,16}$")
+
+
+def gag_id(url: str) -> str | None:
+    if _host(url) not in ("9gag.com", "www.9gag.com"):
+        return None
+    parts = _path_parts(url)
+    if len(parts) == 2 and parts[0] == "gag" and _9GAG_ID_RE.match(parts[1]):
+        return parts[1]
+    return None
+
+
+def is_9gag_url(url: str) -> bool:
+    return urlparse(url).scheme == "https" and gag_id(url) is not None
+
+
+# --------------------------- منصات محجوبة من خادم الويب (تعريف + رسالة فقط)
+#
+# مثبت حياً 2026-12-25 من شبكة مركز بيانات: IMDb يرد 202 (WAF) ومستخرج
+# yt-dlp مكسور عنده، وPexels تحدي Cloudflare ‏403، وUnsplash حماية
+# Anubis ‏401/403، وVeoh صفحاته 404/مدفوعة. لا تجاوز ولا كوكيز ولا
+# مفاتيح API: تعريف بالرابط ورسالة عربية حاسمة سريعة بدل تعليق/فشل غامض.
+
+def blocked_platform(url: str) -> str | None:
+    """'imdb'/'pexels'/'unsplash'/'veoh' إن كان رابط محتوى منها، وإلا None."""
+    host = _host(url)
+    parts = _path_parts(url)
+    if host in ("imdb.com", "www.imdb.com", "m.imdb.com"):
+        if parts and parts[0] in ("video", "videoplayer", "title"):
+            return "imdb"
+        return None
+    if host in ("pexels.com", "www.pexels.com"):
+        if parts and parts[0] in ("video", "photo"):
+            return "pexels"
+        return None
+    if host in ("unsplash.com", "www.unsplash.com"):
+        if parts and parts[0] in ("photos", "videos"):
+            return "unsplash"
+        return None
+    if host in ("veoh.com", "www.veoh.com"):
+        if parts and parts[0] in ("watch", "videos"):
+            return "veoh"
+        return None
+    return None

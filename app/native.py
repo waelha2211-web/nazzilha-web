@@ -863,6 +863,279 @@ def resolve_kwai(url: str, is_canceled: CancelFn) -> Resolved:
         _KWAI_RELATED_ONLY if related_only else _KWAI_NO_VIDEO)
 
 
+# --------------------------------------------------------------- Bilibili
+#
+# صفحة المشاهدة ترد 412 على yt-dlp من مراكز البيانات (مثبت 2026-12-25)،
+# فواجهة بيليبيلي العامة المجهولة هي الأساس: view للعنوان/المصغّر/الأجزاء
+# وplayurl (fnval=1) لMP4 تقدمي واحد بدرجة qn، بلا كوكيز ولا تسجيل دخول.
+# User-Agent متصفح على api.bilibili.com يثير 412 أيضاً (مثبت)، فنعرّف
+# بأنفسنا بصدق. الأنمي/المدفوع/المقيد منطقة/تسجيل الدخول رسائل حاسمة.
+
+_BILI_UA = "nazzilha-web/1.0"
+_BILI_QN = {"best": 80, "1080": 80, "720": 64, "360": 16, "mp3": 16}
+_BILI_QN_LABEL = {80: "1080p", 64: "720p", 32: "480p", 16: "360p"}
+_BILI_BLOCKED = (
+    "بيليبيلي حجب طلب خادم الويب (حماية ضد الروبوتات)، فما قدرنا "
+    "ننزّل هالفيديو من الويب حالياً. جرّبه بتطبيق «نزّلها» على هاتفك، "
+    "أو رابط فيديو عاماً آخر."
+)
+
+
+def _bilibili_api(path: str, referer: str, is_canceled: CancelFn) -> dict:
+    resource = fetch_resource(
+        "https://api.bilibili.com" + path,
+        lambda h: h == "api.bilibili.com", "بيليبيلي",
+        user_agent=_BILI_UA, referer=referer, accept="application/json",
+        is_canceled=is_canceled,
+    )
+    if resource.status in (403, 412):
+        raise DefinitiveError(_BILI_BLOCKED)
+    if resource.status != 200:
+        raise UserError("بيليبيلي رد بخطأ، حاول مرة أخرى بعد قليل.")
+    try:
+        data = json.loads(resource.text)
+    except ValueError:
+        raise UserError("بيليبيلي رد ببيانات غير مفهومة، حاول مرة أخرى.") from None
+    if not isinstance(data, dict):
+        raise UserError("بيليبيلي رد ببيانات غير مفهومة، حاول مرة أخرى.")
+    code = data.get("code")
+    if code == 0 and isinstance(data.get("data"), dict):
+        return data["data"]
+    if code == -404:
+        raise DefinitiveError(
+            "هالفيديو على بيليبيلي غير متاح من بلد الخادم أو محذوف، "
+            "فلا يمكن تحميله من الويب. تأكد من الرابط أو جرّب فيديو عاماً آخر."
+        )
+    if code == -403:
+        raise DefinitiveError(
+            "بيليبيلي طلب تسجيل الدخول لهذا المحتوى أو هو خاص، "
+            "فلا يمكن تحميله مباشرة دون حساب."
+        )
+    if code in (-352, -412, -509):
+        raise DefinitiveError(_BILI_BLOCKED)
+    if code == -400:
+        raise DefinitiveError(
+            "رابط بيليبيلي هذا غير صالح؛ الصق رابط فيديو عام "
+            "(مثل bilibili.com/video/BV…)."
+        )
+    raise UserError("تعذر جلب بيانات الفيديو من بيليبيلي، حاول مرة أخرى بعد قليل.")
+
+
+def _bilibili_resolve_short(url: str, is_canceled: CancelFn) -> str:
+    """b23.tv -> رابط فيديو www؛ التتبع داخل مضيفات بيليبيلي فقط."""
+    resource = fetch_resource(
+        url, parsers.is_bilibili_host, "بيليبيلي",
+        user_agent=_BILI_UA, is_canceled=is_canceled,
+    )
+    canonical = parsers.bilibili_canonical_url(resource.final_url)
+    if canonical:
+        # ?p= قد يكون في رابط المشاركة القصير نفسه لا في الوجهة
+        part = parsers.bilibili_part(url)
+        if part > 1 and "?p=" not in canonical:
+            canonical += f"?p={part}"
+        return canonical
+    kind = parsers.bilibili_kind(resource.final_url)
+    if kind == "bangumi":
+        raise DefinitiveError(_BILI_BANGUMI)
+    if kind == "cheese":
+        raise DefinitiveError(_BILI_CHEESE)
+    raise DefinitiveError(
+        "رابط b23.tv هذا لا يشير إلى فيديو عام محدد على بيليبيلي؛ "
+        "الصق رابط الفيديو نفسه."
+    )
+
+
+_BILI_BANGUMI = (
+    "هذا رابط أنمي/مسلسل (bangumi) على بيليبيلي، وغالباً مقيد بمنطقة "
+    "أو اشتراك، فلا يمكن تحميله مباشرة. الصق رابط فيديو عام "
+    "(مثل bilibili.com/video/BV…)."
+)
+_BILI_CHEESE = (
+    "هذا رابط دورة مدفوعة على بيليبيلي، فلا يمكن تحميلها دون شراء. "
+    "الصق رابط فيديو عام (مثل bilibili.com/video/BV…)."
+)
+
+
+def bilibili_definitive(url: str) -> str | None:
+    """رسالة حاسمة لأشكال بيليبيلي غير المدعومة، أو None للفيديو/القصير."""
+    kind = parsers.bilibili_kind(url)
+    if kind == "bangumi":
+        return _BILI_BANGUMI
+    if kind == "cheese":
+        return _BILI_CHEESE
+    if kind == "live":
+        return (
+            "روابط بيليبيلي المدعومة هي الفيديوهات العامة المسجلة، "
+            "لا البث المباشر. الصق رابط فيديو عام."
+        )
+    if kind == "other":
+        return (
+            "روابط بيليبيلي المدعومة هي الفيديوهات العامة "
+            "(مثل bilibili.com/video/BV… أو b23.tv/…)، "
+            "لا الحسابات أو الصفحات العامة."
+        )
+    return None
+
+
+def _bilibili_view(url: str, is_canceled: CancelFn) -> tuple[str, dict, dict, int]:
+    """(الرابط القانوني، بيانات view، الجزء المطلوب، رقم الجزء)."""
+    if parsers.bilibili_kind(url) == "short":
+        url = _bilibili_resolve_short(url, is_canceled)
+    canonical = parsers.bilibili_canonical_url(url)
+    found = parsers.bilibili_video_id(url)
+    if not canonical or not found:
+        raise DefinitiveError(bilibili_definitive(url) or _BILI_BLOCKED)
+    kind, video_id = found
+    query = f"bvid={video_id}" if kind == "bvid" else f"aid={video_id}"
+    data = _bilibili_api(
+        f"/x/web-interface/view?{query}", canonical, is_canceled)
+    redirect = data.get("redirect_url") or ""
+    if isinstance(redirect, str) and "/bangumi/" in redirect:
+        raise DefinitiveError(_BILI_BANGUMI)
+    rights = data.get("rights") if isinstance(data.get("rights"), dict) else {}
+    if (rights.get("pay") or rights.get("ugc_pay") or rights.get("arc_pay")) \
+            and not rights.get("free_watch"):
+        raise DefinitiveError(
+            "هذا الفيديو على بيليبيلي مدفوع/للمشتركين، فلا يمكن تحميله "
+            "مباشرة دون شراء أو اشتراك."
+        )
+    if rights.get("is_stein_gate"):
+        raise DefinitiveError(
+            "هذا فيديو تفاعلي متفرع على بيليبيلي، فلا يمكن تحميله "
+            "كملف واحد. الصق رابط فيديو عام عادي."
+        )
+    pages = [p for p in (data.get("pages") or []) if isinstance(p, dict)]
+    part_no = parsers.bilibili_part(url)
+    if pages and part_no > len(pages):
+        raise DefinitiveError(
+            f"هذا الفيديو على بيليبيلي فيه {len(pages)} أجزاء فقط، "
+            f"فالجزء {part_no} غير موجود. جرّب ?p= برقم أصغر."
+        )
+    page = pages[part_no - 1] if pages else {}
+    return canonical, data, page, part_no
+
+
+def _bilibili_playurl(canonical: str, data: dict, page: dict, quality: str,
+                      is_canceled: CancelFn) -> tuple[parsers.Candidate, int]:
+    bvid = data.get("bvid")
+    cid = page.get("cid") or data.get("cid")
+    if not bvid or not cid:
+        raise UserError("بيليبيلي لم يعرض ملف تحميل لهذا الفيديو.")
+    qn = _BILI_QN.get(quality, 80)
+    play = _bilibili_api(
+        f"/x/player/playurl?bvid={bvid}&cid={cid}&qn={qn}&fnval=1&fourk=1",
+        canonical, is_canceled)
+    durl = [d for d in (play.get("durl") or []) if isinstance(d, dict)]
+    urls: list[str] = []
+    size = 0
+    for entry in durl:
+        for key in ("url",):
+            if isinstance(entry.get(key), str):
+                urls.append(entry[key])
+        for backup in entry.get("backup_url") or []:
+            if isinstance(backup, str):
+                urls.append(backup)
+        if isinstance(entry.get("size"), int):
+            size += entry["size"]
+    # مقاطع durl المتعددة ملف واحد مجزأ: لا نلصقها بصمت، أول مقطع كامل
+    # فقط إن كان وحده؛ التجزئة نادرة في fnval=1 وتُقال صراحة.
+    if len(durl) > 1:
+        raise UserError(
+            "بيليبيلي عرض هالفيديو مجزأً لملفات عدة، فما قدرنا نجهّزه "
+            "ملفاً واحداً من الويب. جرّب جودة أدنى أو فيديو آخر."
+        )
+    allowed = [u for u in urls if parsers.is_allowed_bilibili_media(u)]
+    # مرآة Akamai أثبتت العمل من مراكز البيانات بينما bilivideo.com
+    # ردت 403 حياً 2026-12-25، فنفضّلها إن عرضتها الواجهة (url/backup).
+    allowed.sort(key=lambda u: 0 if ".akamaized.net/" in u else 1)
+    if not allowed:
+        raise DefinitiveError(
+            "بيليبيلي لم يعرض ملف تحميل عاماً لهذا الفيديو؛ قد يحتاج "
+            "تسجيل دخول أو اشتراكاً، أو مقيداً بمنطقة الخادم."
+        )
+    dimension = page.get("dimension") if isinstance(page.get("dimension"), dict) else {}
+    width = dimension.get("width") if isinstance(dimension.get("width"), int) else 0
+    height = dimension.get("height") if isinstance(dimension.get("height"), int) else 0
+    if dimension.get("rotate") in (90, 270):
+        width, height = height, width
+    actual_qn = play.get("quality") if isinstance(play.get("quality"), int) else qn
+    return parsers.Candidate(allowed[0], width, height, size=size), actual_qn
+
+
+def resolve_bilibili(url: str, quality: str, is_canceled: CancelFn) -> Resolved:
+    """بيليبيلي: MP4 تقدمي من الواجهة العامة بدرجة الجودة، جزء واحد فقط."""
+    canonical, data, page, part_no = _bilibili_view(url, is_canceled)
+    candidate, actual_qn = _bilibili_playurl(
+        canonical, data, page, quality, is_canceled)
+    pages = data.get("pages") or []
+    title = data.get("title") if isinstance(data.get("title"), str) else None
+    if len(pages) > 1:
+        part_name = page.get("part") if isinstance(page.get("part"), str) else ""
+        title = f"{title or 'Bilibili'} p{part_no:02d} {part_name}".strip()
+    thumb = data.get("pic") if isinstance(data.get("pic"), str) else None
+    if thumb and thumb.startswith("http://"):
+        thumb = "https://" + thumb[len("http://"):]
+    if thumb and not parsers.is_allowed_bilibili_thumbnail(thumb):
+        thumb = None
+    duration = page.get("duration") or data.get("duration")
+    note = ""
+    requested_qn = _BILI_QN.get(quality, 80)
+    if quality in ("best", "1080") and actual_qn < requested_qn:
+        note = (
+            f"بيليبيلي أعطى {_BILI_QN_LABEL.get(actual_qn, 'جودة أدنى')} "
+            "كحد أقصى دون تسجيل دخول، فهذا أعلى ما هو متاح عاماً."
+        )
+    return Resolved(
+        candidate, canonical,
+        f"Bilibili-{data.get('bvid') or 'video'}"
+        + (f"-p{part_no}" if len(pages) > 1 else ""),
+        "بيليبيلي", title=title, thumbnail=thumb,
+        duration=float(duration) if isinstance(duration, (int, float)) else None,
+        note=note,
+    )
+
+
+# --------------------------------------------------------------- Tumblr
+
+_TUMBLR_NO_VIDEO = (
+    "ما لقيت فيديو مستضافاً على تمبلر في هالمنشور. قد يكون صورة أو "
+    "نصاً أو خاصاً/محذوفاً؛ الصق رابط منشور فيديو عام على تمبلر."
+)
+
+
+def resolve_tumblr(url: str, is_canceled: CancelFn) -> Resolved:
+    """تمبلر: og:video المستضاف من صفحة www (نسخة MP4 واحدة)."""
+    canonical = parsers.tumblr_canonical_url(url)
+    found = parsers.tumblr_post(url)
+    if not canonical or not found:
+        raise DefinitiveError(
+            "روابط تمبلر المدعومة هي منشورات الفيديو العامة "
+            "(مثل tumblr.com/<blog>/<id>)، لا الحسابات أو الخلاصات."
+        )
+    blog, post_id = found
+    try:
+        page = fetch_page(
+            canonical, parsers.is_tumblr_host, "تمبلر",
+            user_agent=_DESKTOP_UA, is_canceled=is_canceled)
+    except RedirectBlockedError:
+        raise DefinitiveError(_TUMBLR_NO_VIDEO) from None
+    parsed = parsers.parse_tumblr_page(page.html)
+    candidate = parsed["candidate"]
+    if candidate is None:
+        if parsed["external"]:
+            raise DefinitiveError(
+                f"فيديو هالمنشور على تمبلر مضمّن من {parsed['external']} "
+                "وليس مستضافاً على تمبلر؛ الصق رابط الفيديو الأصلي من "
+                "مصدره ومننزّله من هناك."
+            )
+        raise DefinitiveError(_TUMBLR_NO_VIDEO)
+    return Resolved(
+        candidate, page.final_url, f"Tumblr-{blog}-{post_id}", "تمبلر",
+        title=parsed["title"], thumbnail=parsed["thumbnail"],
+        note="تمبلر يعطي نسخة MP4 واحدة بجودتها المنشورة.",
+    )
+
+
 _BLOCK_MESSAGES = {
     "password": "هذا الفيديو محمي بكلمة سر على {platform}، فلا يمكن تحميله.",
     "private": "هذا الفيديو خاص على {platform}، فلا يمكن تحميله.",
@@ -1028,6 +1301,25 @@ def resolve_dailymotion(url: str, is_canceled: CancelFn) -> Resolved:
 
 def native_preview(url: str) -> dict:
     """معاينة من صفحة المنصة أو بيانات مشغّلها؛ الغائب يبقى None، لا اختراع."""
+    if parsers.is_bilibili_url(url):
+        resolved = resolve_bilibili(url, "best", lambda: False)
+        return {
+            "platform": "بيليبيلي",
+            "title": resolved.title,
+            "thumbnail": resolved.thumbnail,
+            "duration": resolved.duration,
+            "approx_size": resolved.candidate.size or None
+            if resolved.candidate else None,
+        }
+    if parsers.is_tumblr_url(url):
+        resolved = resolve_tumblr(url, lambda: False)
+        return {
+            "platform": "تمبلر",
+            "title": resolved.title,
+            "thumbnail": resolved.thumbnail,
+            "duration": None,
+            "approx_size": None,
+        }
     if parsers.is_pinterest_url(url):
         resolved = resolve_pinterest(url, "best", lambda: False)
         thumbnail = resolved.thumbnail
@@ -1219,6 +1511,8 @@ def _allowed_media_url(url: str) -> bool:
         or parsers.is_allowed_vimeo_media(url)
         or parsers.is_allowed_pinterest_media(url)
         or parsers.is_allowed_reddit_media(url)
+        or parsers.is_allowed_bilibili_media(url)
+        or parsers.is_allowed_tumblr_media(url)
     )
 
 
@@ -1425,7 +1719,11 @@ def download_direct(
                 )
             done_before = done
             headers = {"User-Agent": BROWSER_UA, "Referer": referer}
-            if done:
+            if platform_ar == "بيليبيلي":
+                # CDN بيليبيلي يرفض الطلب بلا Range والمفتوح النهاية
+                # (403 مثبت حياً): شرائح مغلقة 10MB كما يفعل yt-dlp.
+                headers["Range"] = f"bytes={done}-{done + 10 * 1024 * 1024 - 1}"
+            elif done:
                 headers["Range"] = f"bytes={done}-"
             request = urllib.request.Request(current, headers=headers)
             try:

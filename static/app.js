@@ -36,6 +36,15 @@ const PLATFORMS = [
   [/(^|\.)dailymotion\.com$|^dai\.ly$/, "ديلي موشن"],
   [/(^|\.)pinterest\.[a-z.]+$|^pin\.it$/, "بينترست"],
   [/(^|\.)reddit\.com$|(^|\.)redd\.it$/, "ريديت"],
+  [/(^|\.)bilibili\.com$|^b23\.tv$/, "بيليبيلي"],
+  [/(^|\.)tumblr\.com$/, "تمبلر"],
+  [/(^|\.)ted\.com$/, "TED"],
+  [/(^|\.)linkedin\.com$/, "لينكدإن"],
+  [/(^|\.)9gag\.com$/, "9GAG"],
+  [/(^|\.)imdb\.com$/, "آي إم دي بي"],
+  [/(^|\.)pexels\.com$/, "بيكسلز"],
+  [/(^|\.)unsplash\.com$/, "أنسبلاش"],
+  [/(^|\.)veoh\.com$/, "فيوه"],
 ];
 const QUALITY_LABELS = { best: "أفضل جودة", "1080": "1080", "720": "720", "360": "360", mp3: "MP3 صوت" };
 const LS = { quality: "nazzilha.quality", shareAuto: "nazzilha.shareAuto",
@@ -283,12 +292,16 @@ document.addEventListener("visibilitychange", () => {
 /* ترتيب شرائح المنصات وملصقاتها كما في تطبيق أندرويد (HistoryFilter) */
 const PLATFORM_KEYS = ["youtube", "tiktok", "facebook", "x", "instagram",
   "threads", "snapchat", "likee", "kwai", "dailymotion", "vimeo",
-  "pinterest", "reddit", "tools", "other"];
+  "pinterest", "reddit", "bilibili", "tumblr", "ted", "linkedin",
+  "9gag", "imdb", "pexels", "unsplash", "veoh", "tools", "other"];
 const PLATFORM_LABELS = { youtube: "يوتيوب", tiktok: "تيك توك",
   facebook: "فيسبوك", x: "إكس", instagram: "إنستغرام", threads: "ثريدز",
   snapchat: "سناب شات", likee: "لايكي", kwai: "كواي",
   dailymotion: "ديلي موشن", vimeo: "فيميو", pinterest: "بينترست",
-  reddit: "ريديت", tools: "أدوات", other: "أخرى" };
+  reddit: "ريديت", bilibili: "بيليبيلي", tumblr: "تمبلر", ted: "TED",
+  linkedin: "لينكدإن", "9gag": "9GAG", imdb: "آي إم دي بي",
+  pexels: "بيكسلز", unsplash: "أنسبلاش", veoh: "فيوه",
+  tools: "أدوات", other: "أخرى" };
 function historyPlatformKey(item) {
   /* الملصق المحفوظ أولاً؛ سجل قديم بلا منصة يُستنتج من بادئة الاسم كالتطبيق */
   const p = String((item && item.platform) || "").trim();
@@ -310,6 +323,15 @@ function historyPlatformKey(item) {
       || lower.includes("pin.it")) return "pinterest";
   if (p.includes("ريديت") || lower.includes("reddit")
       || lower.includes("redd.it")) return "reddit";
+  if (p.includes("بيليبيلي") || lower.includes("bilibili")) return "bilibili";
+  if (p.includes("تمبلر") || lower.includes("tumblr")) return "tumblr";
+  if (p === "TED" || lower === "ted") return "ted";
+  if (p.includes("لينكدإن") || lower.includes("linkedin")) return "linkedin";
+  if (lower.includes("9gag")) return "9gag";
+  if (p.includes("آي إم دي بي") || lower.includes("imdb")) return "imdb";
+  if (p.includes("بيكسلز") || lower.includes("pexels")) return "pexels";
+  if (p.includes("أنسبلاش") || lower.includes("unsplash")) return "unsplash";
+  if (p.includes("فيوه") || lower.includes("veoh")) return "veoh";
   if (p.includes("أدوات") || lower.includes("tools")) return "tools";
   if (p && p !== "—") return "other";
   const n = String((item && item.filename) || "").toLowerCase();
@@ -321,7 +343,10 @@ function historyPlatformKey(item) {
     ["snapchat-", "snapchat"], ["snap-", "snapchat"],
     ["instagram-", "instagram"], ["tiktok-", "tiktok"],
     ["youtube-", "youtube"], ["facebook-", "facebook"],
-    ["pinterest-", "pinterest"], ["reddit-", "reddit"]];
+    ["pinterest-", "pinterest"], ["reddit-", "reddit"],
+    ["bilibili-", "bilibili"], ["tumblr-", "tumblr"], ["ted-", "ted"],
+    ["linkedin-", "linkedin"], ["9gag-", "9gag"], ["imdb-", "imdb"],
+    ["pexels-", "pexels"], ["unsplash-", "unsplash"], ["veoh-", "veoh"]];
   for (const [prefix, key] of prefixes) if (n.startsWith(prefix)) return key;
   /* رابط محفوظ بلا منصة: نستنتج من نطاقه قبل «أخرى» */
   const url = String((item && item.url) || "").toLowerCase();
@@ -332,6 +357,10 @@ function historyPlatformKey(item) {
     ["kw.ai", "kwai"], ["dailymotion.", "dailymotion"], ["dai.ly", "dailymotion"],
     ["vimeo.", "vimeo"], ["pinterest.", "pinterest"], ["pin.it", "pinterest"],
     ["reddit.", "reddit"], ["redd.it", "reddit"],
+    ["bilibili.", "bilibili"], ["b23.tv", "bilibili"],
+    ["tumblr.", "tumblr"], ["ted.com", "ted"],
+    ["linkedin.", "linkedin"], ["9gag.", "9gag"], ["imdb.", "imdb"],
+    ["pexels.", "pexels"], ["unsplash.", "unsplash"], ["veoh.", "veoh"],
     ["x.com", "x"], ["twitter.", "x"]];
   for (const [host, key] of hosts) if (url.includes(host)) return key;
   return "other";

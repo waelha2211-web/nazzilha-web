@@ -38,10 +38,31 @@ check("platform labels mirror app (x as إكس on web)", () => {
   assert.strictEqual(api.PLATFORM_LABELS.youtube, "يوتيوب");
   assert.strictEqual(api.PLATFORM_LABELS.x, "إكس");
   assert.strictEqual(api.PLATFORM_LABELS.other, "أخرى");
-  assert.strictEqual(api.PLATFORM_KEYS.length, 15);
+  assert.strictEqual(api.PLATFORM_KEYS.length, 24);
 });
 
 /* استنتاج منصة سجل قديم */
+check("new platform chips labels and inference", () => {
+  assert.strictEqual(api.PLATFORM_LABELS.bilibili, "بيليبيلي");
+  assert.strictEqual(api.PLATFORM_LABELS.tumblr, "تمبلر");
+  assert.strictEqual(api.PLATFORM_LABELS.ted, "TED");
+  assert.strictEqual(api.PLATFORM_LABELS.linkedin, "لينكدإن");
+  assert.strictEqual(api.PLATFORM_LABELS["9gag"], "9GAG");
+  assert.strictEqual(api.PLATFORM_LABELS.imdb, "آي إم دي بي");
+  assert.strictEqual(api.PLATFORM_LABELS.pexels, "بيكسلز");
+  assert.strictEqual(api.PLATFORM_LABELS.unsplash, "أنسبلاش");
+  assert.strictEqual(api.PLATFORM_LABELS.veoh, "فيوه");
+  assert.strictEqual(api.historyPlatformKey({ platform: "بيليبيلي" }), "bilibili");
+  assert.strictEqual(api.historyPlatformKey({ filename: "Tumblr-blog-1.mp4" }), "tumblr");
+  assert.strictEqual(api.historyPlatformKey(
+    { filename: "v.mp4", url: "https://b23.tv/AbC123" }), "bilibili");
+  assert.strictEqual(api.historyPlatformKey(
+    { filename: "v.mp4", url: "https://www.ted.com/talks/x" }), "ted");
+  assert.deepStrictEqual(api.presentPlatformKeys(
+    [{ platform: "9GAG" }, { platform: "بيليبيلي" }, { platform: "TED" }]),
+    ["bilibili", "ted", "9gag"]);
+});
+
 check("old record inferred from filename prefix", () => {
   assert.strictEqual(api.historyPlatformKey({ filename: "Likee-AD3J9F.mp4" }), "likee");
   assert.strictEqual(api.historyPlatformKey({ filename: "Instagram-DhD3cIuEbri.zip" }), "instagram");

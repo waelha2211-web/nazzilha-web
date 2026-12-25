@@ -504,6 +504,73 @@ def _fallback_ytdlp(
         title or stem, output.suffix.lstrip(".") or "mp4"), ""
 
 
+_BLOCKED_MESSAGES = {
+    "imdb": (
+        "آي إم دي بي يمنع التحميل من خادم الويب حالياً (حماية ضد "
+        "الروبوتات)، فما قدرنا ننزّل هالمقطع من الويب. جرّبه بتطبيق "
+        "«نزّلها» على هاتفك، أو رابطاً من منصة أخرى."
+    ),
+    "pexels": (
+        "بيكسلز يحجب خوادم التحميل حالياً (حماية ضد الروبوتات)، فما "
+        "قدرنا ننزّل هالمحتوى من الويب. نزّله مباشرة من موقع بيكسلز "
+        "على هاتفك، أو جرّب تطبيق «نزّلها»."
+    ),
+    "unsplash": (
+        "أنسبلاش يحجب خوادم التحميل حالياً (حماية ضد الروبوتات)، فما "
+        "قدرنا ننزّل هالصورة من الويب. نزّلها مباشرة من موقع أنسبلاش "
+        "على هاتفك، أو جرّب تطبيق «نزّلها»."
+    ),
+    "veoh": (
+        "فيوه ما عاد يعرض فيديوهات عامة قابلة للتحميل (صفحاته "
+        "مدفوعة/غير موجودة)، فلا يمكن تحميل هالرابط. جرّب رابط "
+        "فيديو عاماً من منصة أخرى."
+    ),
+}
+
+
+def _platform_definitive(url: str) -> str | None:
+    """رسالة حاسمة سريعة لأشكال روابط معروفة غير قابلة للتحميل، أو None."""
+    blocked = parsers.blocked_platform(url)
+    if blocked:
+        return _BLOCKED_MESSAGES[blocked]
+    if parsers.is_bilibili_host(_hostname(url)):
+        return native.bilibili_definitive(url)
+    if parsers.is_tumblr_host(_hostname(url)) and not parsers.is_tumblr_url(url):
+        return (
+            "روابط تمبلر المدعومة هي منشورات الفيديو العامة "
+            "(مثل tumblr.com/<blog>/<id>)، لا الحسابات أو الخلاصات."
+        )
+    ted = parsers.ted_kind(url)
+    if ted in ("series", "playlist"):
+        return (
+            "هذا رابط سلسلة/قائمة TED؛ «نزّلها» تنزّل محاضرة واحدة كل "
+            "مرة. الصق رابط المحاضرة نفسها (ted.com/talks/…)."
+        )
+    if ted == "other":
+        return (
+            "روابط TED المدعومة هي المحاضرات العامة "
+            "(مثل ted.com/talks/…)، لا الصفحات العامة."
+        )
+    linkedin = parsers.linkedin_kind(url)
+    if linkedin == "learning":
+        return (
+            "دورات لينكدإن التعليمية مدفوعة/بتسجيل دخول، فلا يمكن "
+            "تحميلها مباشرة. الصق رابط منشور فيديو عام على لينكدإن."
+        )
+    if linkedin in ("event", "other"):
+        return (
+            "روابط لينكدإن المدعومة هي منشورات الفيديو العامة فقط، "
+            "لا الحسابات أو الشركات أو الفعاليات. إن كان المنشور "
+            "خاصاً أو يحتاج تسجيل دخول فلن يعمل أيضاً."
+        )
+    if parsers.is_9gag_host(_hostname(url)) and not parsers.is_9gag_url(url):
+        return (
+            "روابط 9GAG المدعومة هي روابط المنشورات "
+            "(مثل 9gag.com/gag/…)، لا الحسابات أو الأقسام."
+        )
+    return None
+
+
 def _run_job(job: Job) -> None:
     if job.cancel_event.is_set():
         _finish(job, "canceled", "تم إلغاء التحميل.")
@@ -518,7 +585,37 @@ def _run_job(job: Job) -> None:
         assert job.dir_path is not None
         job.dir_path.mkdir(parents=True, exist_ok=True)
         note = ""
-        if parsers.is_threads_url(url):
+        definitive = _platform_definitive(url)
+        if definitive:
+            raise DefinitiveError(definitive)
+        if parsers.is_bilibili_url(url):
+            try:
+                resolved = native.resolve_bilibili(
+                    url, quality, job.cancel_event.is_set)
+                output, filename, note = _native_download(
+                    job, resolved, deadline)
+            except (CanceledError, DefinitiveError):
+                raise
+            except UserError as exc:
+                # فشل واجهة غير حاسم: yt-dlp احتياطاً (قد ينجح من شبكة
+                # أخرى)، وإلا رسالة بيليبيلي الصريحة نفسها دون تعليق.
+                canonical = parsers.bilibili_canonical_url(url) or url
+                output, filename, note = _fallback_ytdlp(
+                    job, canonical, deadline, exc.message,
+                    "Bilibili-video",
+                )
+        elif parsers.is_tumblr_url(url):
+            try:
+                resolved = native.resolve_tumblr(url, job.cancel_event.is_set)
+                output, filename, note = _native_download(
+                    job, resolved, deadline)
+            except (CanceledError, DefinitiveError):
+                raise
+            except UserError as exc:
+                output, filename, note = _fallback_ytdlp(
+                    job, url, deadline, exc.message, "Tumblr-video",
+                )
+        elif parsers.is_threads_url(url):
             resolved = native.resolve_threads(url, quality, job.cancel_event.is_set)
             output, filename, note = _native_download(job, resolved, deadline)
         elif parsers.is_instagram_url(url):
@@ -842,6 +939,18 @@ async def healthz():
 
 def _preview_sync(url: str) -> dict:
     url = validate_public_url(url)
+    definitive = _platform_definitive(url)
+    if definitive:
+        raise DefinitiveError(definitive)
+    if parsers.is_bilibili_url(url) or parsers.is_tumblr_url(url):
+        try:
+            return native.native_preview(url)
+        except DefinitiveError:
+            raise
+        except UserError:
+            # فشل أصلي غير حاسم: معاينة yt-dlp احتياطاً قبل إعلان الفشل
+            canonical = parsers.bilibili_canonical_url(url) or url
+            return engine.ytdlp_preview(canonical)
     if parsers.is_snapchat_url(url):
         if parsers.snapchat_is_account_url(url):
             raise DefinitiveError(

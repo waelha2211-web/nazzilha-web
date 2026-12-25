@@ -11,7 +11,7 @@ from typing import Callable
 from urllib.parse import urlparse
 
 from .config import SETTINGS
-from .security import CanceledError, UserError, strip_urls
+from .security import CanceledError, DefinitiveError, UserError, strip_urls
 
 log = logging.getLogger("nazzilha.engine")
 
@@ -43,6 +43,15 @@ _PLATFORM_BY_HOST = [
     (("reddit.com", "redd.it"), "ريديت"),
     (("pinterest.com", "pin.it"), "بينترست"),
     (("soundcloud.com",), "ساوند كلاود"),
+    (("bilibili.com", "b23.tv"), "بيليبيلي"),
+    (("tumblr.com",), "تمبلر"),
+    (("ted.com",), "TED"),
+    (("linkedin.com",), "لينكدإن"),
+    (("9gag.com",), "9GAG"),
+    (("imdb.com",), "آي إم دي بي"),
+    (("pexels.com",), "بيكسلز"),
+    (("unsplash.com",), "أنسبلاش"),
+    (("veoh.com",), "فيوه"),
 ]
 
 
@@ -676,15 +685,32 @@ class _SilentLogger:
 def map_ytdlp_error(exc: Exception, platform: str) -> UserError:
     """ترجمة أخطاء yt-dlp إلى عربية تسمي السبب، دون أي رابط أو نص خام."""
     text = strip_urls(str(exc)).lower()
+    if "412" in text or "precondition failed" in text:
+        # بيليبيلي تحديداً: حماية روبوتات على مراكز البيانات، حاسمة وسريعة
+        return DefinitiveError(
+            f"{platform} حجب طلب خادم الويب (حماية ضد الروبوتات HTTP 412)، "
+            "فما قدرنا ننزّل هالمحتوى من الويب حالياً. جرّبه بتطبيق "
+            "«نزّلها» على هاتفك، أو رابطاً عاماً آخر."
+        )
+    if "does not contain a video" in text or "no video formats" in text:
+        return DefinitiveError(
+            f"ما لقيت فيديو في هالرابط على {platform}؛ قد يكون منشور "
+            "صورة/نص أو محتوى يحتاج تسجيل دخول. الصق رابط فيديو عام."
+        )
+    if "premium" in text or "supporter-only" in text or "purchase" in text:
+        return DefinitiveError(
+            f"هذا المحتوى على {platform} مدفوع/للمشتركين، فلا يمكن "
+            "تحميله مباشرة دون شراء أو اشتراك."
+        )
     if "private" in text:
-        return UserError(f"هذا المحتوى على {platform} خاص، فلا يمكن تحميله.")
+        return DefinitiveError(f"هذا المحتوى على {platform} خاص، فلا يمكن تحميله.")
     if any(k in text for k in ("sign in", "login", "log in", "cookies",
                                "authentication", "not a bot")):
-        return UserError(
+        return DefinitiveError(
             f"{platform} طلب تسجيل الدخول لهذا المحتوى، فلا يمكن تحميله مباشرة."
         )
     if "drm" in text:
-        return UserError(
+        return DefinitiveError(
             f"هذا الفيديو على {platform} محمي بـDRM، فلا يمكن تحميله "
             "مباشرة؛ جرّب فيديو آخر غير محمي."
         )
@@ -697,13 +723,13 @@ def map_ytdlp_error(exc: Exception, platform: str) -> UserError:
     if any(k in text for k in ("age-restricted", "age restricted",
                                "confirm your age", "18 years",
                                "inappropriate for some users")):
-        return UserError(f"هذا المحتوى على {platform} مقيد بالعمر، فلا يمكن تحميله.")
+        return DefinitiveError(f"هذا المحتوى على {platform} مقيد بالعمر، فلا يمكن تحميله.")
     if any(k in text for k in ("copyright", "blocked in your country",
                                "not available in your country", "geo")):
-        return UserError(f"هذا المحتوى محجوب في بلد الخادم أو لأسباب حقوق، فلا يمكن تحميله.")
+        return DefinitiveError(f"هذا المحتوى محجوب في بلد الخادم أو لأسباب حقوق، فلا يمكن تحميله.")
     if any(k in text for k in ("video unavailable", "not available", "removed",
                                "does not exist", "404", "gone")):
-        return UserError(f"هذا المحتوى على {platform} غير متاح أو حُذف، تأكد من الرابط.")
+        return DefinitiveError(f"هذا المحتوى على {platform} غير متاح أو حُذف، تأكد من الرابط.")
     if "unsupported url" in text or "no suitable extractor" in text:
         return UserError("هذا الرابط غير مدعوم؛ جرّب رابط فيديو عام من منصة معروفة.")
     if "larger than max-filesize" in text or "max_filesize" in text:
@@ -722,8 +748,12 @@ def map_ytdlp_error(exc: Exception, platform: str) -> UserError:
 
 def _approx_size(info: dict) -> int | None:
     total = 0
+    duration = info.get("duration") or 0
     for fmt in info.get("requested_formats") or []:
         size = fmt.get("filesize") or fmt.get("filesize_approx") or 0
+        if not size and fmt.get("tbr") and duration:
+            # HLS بلا أحجام (TED مثلاً): تقدير من معدل البت × المدة
+            size = float(fmt["tbr"]) * 1000 / 8 * float(duration)
         if size:
             total += int(size)
     if total:
@@ -732,12 +762,39 @@ def _approx_size(info: dict) -> int | None:
     return int(size) if size else None
 
 
+def _platform_ydl_tweaks(url: str, opts: dict) -> None:
+    """تعديلات منصات مثبتة حياً: 9GAG يرد 403 إلا لزاحف، وبيليبيلي
+    احتياط yt-dlp بلا إعادة محاولات حتى لا يعلّق على 412."""
+    platform = platform_label(url)
+    if platform == "9GAG":
+        opts["http_headers"] = {"User-Agent": GOOGLEBOT_UA}
+    if platform == "بيليبيلي":
+        opts["retries"] = 0
+        opts["fragment_retries"] = 0
+        opts["socket_timeout"] = 15
+
+
+def _reject_paid_extractor(info: dict) -> None:
+    """أنمي/دورات بيليبيلي عبر yt-dlp: حاسم، لا تحميل مدفوع/مقيد بصمت."""
+    key = str(info.get("extractor_key") or "")
+    if "Bangumi" in key:
+        raise DefinitiveError(
+            "هذا رابط أنمي/مسلسل (bangumi) على بيليبيلي، وغالباً مقيد "
+            "بمنطقة أو اشتراك، فلا يمكن تحميله مباشرة."
+        )
+    if "Cheese" in key:
+        raise DefinitiveError(
+            "هذا رابط دورة مدفوعة على بيليبيلي، فلا يمكن تحميلها دون شراء."
+        )
+
+
 def ytdlp_preview(url: str) -> dict:
     """معاينة عبر extract_info دون تحميل؛ لا أرقام مخترعة (None عند الغياب)."""
     import yt_dlp
 
     fmt, sort = _format_selector("best")
     opts = _ydl_options({"format": fmt, "format_sort": sort, "skip_download": True})
+    _platform_ydl_tweaks(url, opts)
     if platform_label(url) in ("فيميو", "ديلي موشن"):
         opts.update(_impersonate_option())
     platform = platform_label(url)
@@ -748,6 +805,7 @@ def ytdlp_preview(url: str) -> dict:
         raise map_ytdlp_error(exc, platform) from None
     if not info:
         raise UserError(f"ما لقيت فيديو في هذا الرابط على {platform}.")
+    _reject_paid_extractor(info)
     if info.get("_type") == "playlist":
         entries = [e for e in (info.get("entries") or []) if e]
         if not entries:
@@ -830,6 +888,7 @@ def ytdlp_download(
             if quality == "mp3" else []
         ),
     })
+    _platform_ydl_tweaks(url, opts)
     if http_headers:
         merged = {"User-Agent": BROWSER_UA}
         merged.update(http_headers)
@@ -841,6 +900,7 @@ def ytdlp_download(
             info = ydl.extract_info(url, download=False)
             if not info:
                 raise UserError(f"ما لقيت فيديو في هذا الرابط على {platform}.")
+            _reject_paid_extractor(info)
             if info.get("_type") == "playlist":
                 entries = [e for e in (info.get("entries") or []) if e]
                 if not entries:
